@@ -2607,6 +2607,12 @@ async def _on_subscribe(uri: AnyUrl) -> None:
     except LookupError:
         log.warning("inbox: subscribe outside request context for %s", uri_str)
         return
+    # Key by the NORMALIZED uri (same as inbox_uri(), which senders and notifiers
+    # use). Keying by the raw uri_str stored a subscriber from a plugin launched
+    # with JUNTO_PROJECT=spg-safenow under inbox://spg-safenow/... while senders
+    # looked under inbox://spg_safenow/..., so live_subscribers stayed 0 forever
+    # with no error (authz already compared the normalized project).
+    uri_str = inbox_uri(project, agent)
     inbox_subscriptions.setdefault(uri_str, set()).add(session)
     caller = _resolve_caller_identity()
     log_audit(
@@ -2632,6 +2638,9 @@ async def _on_unsubscribe(uri: AnyUrl) -> None:
         session = mcp._mcp_server.request_context.session
     except LookupError:
         return
+    project, agent = _parse_inbox_uri(uri_str)
+    if project and agent:
+        uri_str = inbox_uri(project, agent)  # match the normalized subscribe key
     bucket = inbox_subscriptions.get(uri_str)
     if bucket is None:
         return
@@ -2639,7 +2648,6 @@ async def _on_unsubscribe(uri: AnyUrl) -> None:
     remaining = len(bucket)
     if not bucket:
         inbox_subscriptions.pop(uri_str, None)
-    project, agent = _parse_inbox_uri(uri_str)
     caller = _resolve_caller_identity()
     log_audit(
         "inbox.unsubscribe",
