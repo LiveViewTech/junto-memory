@@ -7,6 +7,7 @@ from typing import Dict, List
 from mcp.server.fastmcp import Context
 
 from shared_memory import claim_gate
+from shared_memory import roles as roles_mod
 from shared_memory.app import mcp
 from shared_memory.clients import get_chroma, get_mongo
 from shared_memory.config import MAX_CONTENT_SIZE, MEMORY_TYPES
@@ -35,6 +36,64 @@ TRANSCRIPT_EXTRACT_TAG = "transcript-extract"
 logger = logging.getLogger(__name__)
 
 
+def _resolve_write_scope(scope, project, session_info):
+    """Apply the design:agent-roles-v0 write scope.
+
+    Returns (kind, name, project, error). kind is None for the legacy path
+    (project given -> project, else global), "project", "global", "role" or
+    "tech". For role/tech, `project` comes back as the ORIGIN project (the
+    record itself is filed to shared_scoped, not the project collection).
+    """
+    try:
+        registry = (roles_mod.load_registry(get_mongo())
+                    if str(scope or "").strip().lower().startswith("role:") else None)
+        kind, name = roles_mod.parse_scope(scope, registry)
+    except ValueError as e:
+        return None, None, project, str(e)
+    session_project = normalize_project(session_info.get("project") or "") or None
+    if kind == "global":
+        if project:
+            return None, None, project, ("scope='global' conflicts with project="
+                                         f"{project!r}: omit one of them")
+        return kind, None, None, None
+    if kind in ("project", "role", "tech"):
+        return kind, name, project or session_project, None
+    return None, None, project, None
+
+
+def _scoped_metadata(kind, name, origin_project, session_info) -> Dict:
+    """Extra Chroma metadata for a role/tech-scoped record."""
+    runtime = session_info.get("runtime") or {}
+    meta = {
+        "scope_key": f"{kind}:{name}",
+        "origin_project": origin_project or "",
+        "origin_agent": session_info.get("claude_instance", ""),
+    }
+    if runtime.get("model"):
+        meta["authoring_model"] = str(runtime["model"])
+    return meta
+
+
+def _scope_advisory(kind, name, origin_project, text, session_info) -> Dict:
+    """Response fields for a role/tech write: where it went + leak warnings."""
+    out = {"scope": f"{kind}:{name}"}
+    held = session_info.get("roles" if kind == "role" else "tech") or []
+    notes = []
+    if name not in held:
+        notes.append(f"you did not declare {kind} {name!r} at session start; "
+                     f"agents holding it will see this record")
+    hits = roles_mod.find_leaks(text, roles_mod.leak_terms(get_mongo(), origin_project))
+    if hits:
+        notes.append(
+            f"mentions {', '.join(hits)} (origin project identifiers). A {kind} "
+            "record is read by every project's agents with that "
+            f"{kind}: strip project/customer details, or re-record it with the "
+            "project scope. The librarian reviews scoped records nightly.")
+    if notes:
+        out["scope_warnings"] = notes
+    return out
+
+
 @mcp.tool()
 async def memory_store(
     session_id: str,
@@ -50,6 +109,7 @@ async def memory_store(
     interface_schema: Dict = None,
     expires_in_days: int = None,
     force_store: bool = False,
+    scope: str = None,
     ctx: Context = None
 ) -> str:
     """
@@ -77,6 +137,10 @@ async def memory_store(
         interface_schema: For interfaces - JSON schema dict for validation
         expires_in_days: Custom expiry (default: 90 for learnings, never for architecture)
         force_store: Set True to store even if duplicate detected
+        scope: Who should see this (design:agent-roles-v0). Omit for the usual
+            behaviour (project if given, else shared). "role:<name>" /
+            "tech:<name>" file it for every agent holding that role / tech in
+            any project (strip project/customer details first).
     """
     error = require_session(session_id)
     if error:
@@ -120,12 +184,20 @@ async def memory_store(
 
     if project:
         project = normalize_project(project)
+    _scope_kind, _scope_name, project, _scope_err = _resolve_write_scope(
+        scope, project, session_info)
+    if _scope_err:
+        return json.dumps({"error": _scope_err})
+    _scoped = _scope_kind in roles_mod.SCOPE_KINDS
 
     # Determine collection. chroma_collection_name mirrors what
     # get_*_collection produces (PROJECT_PREFIX + project / SHARED_PREFIX +
     # shared bucket) so the op-log `ref.collection` carries the same
     # identifier a §5.1 sync replay or §4.7 reconciliation pass will use.
-    if project:
+    if _scoped:
+        collection = await get_shared_collection(chroma, roles_mod.SCOPED_BUCKET)
+        chroma_collection_name = roles_mod.SCOPED_COLLECTION
+    elif project:
         collection = await get_project_collection(chroma, project)
         chroma_collection_name = f"proj_{project}"
     else:
@@ -179,13 +251,16 @@ async def memory_store(
         "files_related": json.dumps(files_related),
         "session_id": session_id,
         "claude_instance": session_info["claude_instance"],
-        "project": project or "",
+        "project": "" if _scoped else (project or ""),
         "created": now,
         "updated": now,
         "content_hash": content_hash,
         "access_count": 0,
         "last_accessed": now
     }
+
+    if _scoped:
+        metadata.update(_scoped_metadata(_scope_kind, _scope_name, project, session_info))
 
     # Add expiry if applicable
     if expires_at:
@@ -257,11 +332,15 @@ async def memory_store(
     # equality check deliberately trips when the write only succeeded because
     # the server repaired a malformed emission (mirrors record_learning).
     result = {"status": "stored_with_recovery" if _lint_notes else "stored", "id": doc_id}
-    if _lint_notes:
-        result["write_lint"] = _lint_notes
+    # action_required belongs to the envelope-leak recovery, NOT to redaction
+    # (mirrors record_learning). It used to sit under `if _redacted`, so a
+    # redacted secret got a false "malformed emission" scold and a real leak
+    # got none.
     if _redacted:
         from shared_memory.redact import redaction_notice
         result.update(redaction_notice(_redacted))
+    if _lint_notes:
+        result["write_lint"] = _lint_notes
         result["action_required"] = (
             "Your tool-call emission is malformed — it serialized the call's own "
             "XML envelope into `content`. The server repaired this write, but it "
@@ -277,6 +356,9 @@ async def memory_store(
         result["overlap_warning"] = overlap_warning
     if duplicate_warning:
         result["duplicate_warning"] = duplicate_warning
+    if _scoped:
+        result.update(_scope_advisory(_scope_kind, _scope_name, project,
+                                      f"{title}\n{content}", session_info))
     return json.dumps(result)
 
 
@@ -352,6 +434,7 @@ async def memory_record_learning(
     details: str,
     project: str = None,
     tags: List[str] = None,
+    scope: str = None,
     ctx: Context = None
 ) -> str:
     """
@@ -376,6 +459,13 @@ async def memory_record_learning(
         details: Details of the learning
         project: Project-specific or omit for cross-project learning
         tags: Tags for categorization
+        scope: Who should see this (design:agent-roles-v0). Omit for the usual
+            behaviour (project if given, else global). "role:<name>" (e.g.
+            "role:qa") files it for every agent with that role in ANY
+            project; "tech:<name>" (e.g. "tech:csharp") for every agent
+            working in that tech. Use role/tech only for lessons that are true
+            regardless of project, and strip project/customer details first.
+            "project" / "global" are explicit forms of the defaults.
     """
     error = require_session(session_id)
     if error:
@@ -430,6 +520,16 @@ async def memory_record_learning(
 
     if project:
         project = normalize_project(project)
+    _scope_kind, _scope_name, project, _scope_err = _resolve_write_scope(
+        scope, project, session_info)
+    if _scope_err:
+        return json.dumps({"error": _scope_err})
+    _scoped = _scope_kind in roles_mod.SCOPE_KINDS
+
+    if _scoped:
+        collection = await get_shared_collection(chroma, roles_mod.SCOPED_BUCKET)
+        chroma_collection_name = roles_mod.SCOPED_COLLECTION
+    elif project:
         collection = await get_project_collection(chroma, project)
         chroma_collection_name = f"proj_{project}"
     else:
@@ -464,10 +564,12 @@ async def memory_record_learning(
         # right collection. Routing was never affected (it goes by collection);
         # the derived view was. Read side falls back to project_from_collection
         # so the historical docs read correctly without a backfill.
-        "project": project or "",
+        "project": "" if _scoped else (project or ""),
         "created": now,
         "updated": now
     }
+    if _scoped:
+        metadata.update(_scoped_metadata(_scope_kind, _scope_name, project, session_info))
     # Session-age axis for the correction-rate study: context depth at write
     # time, injected client-side via the __context_tokens sideband kwarg
     # (inbox plugin hook). Optional — absent for clients without the hook;
@@ -519,6 +621,9 @@ async def memory_record_learning(
         "status": "recorded_with_recovery" if _lint_notes else "recorded",
         "id": doc_id,
     }
+    if _scoped:
+        result.update(_scope_advisory(_scope_kind, _scope_name, project,
+                                      f"{title}\n{details}", session_info))
     if _redacted:
         from shared_memory.redact import redaction_notice
         result.update(redaction_notice(_redacted))

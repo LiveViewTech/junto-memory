@@ -2,7 +2,7 @@
 
 import json
 from datetime import datetime
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from mcp.server.fastmcp import Context
 
@@ -146,6 +146,43 @@ def persist_agent_aliases(db, project_name: str, agent_name: str,
     return {"accepted": accepted, "rejected": rejected}
 
 
+WORKING_MODES = ("team", "coordinator")
+DEFAULT_WORKING_MODE = "team"
+LEAD_ALIAS = "coordinator"
+
+
+def resolve_project_leads(db, project_names: Optional[List[str]] = None) -> Dict[str, str]:
+    """Map project -> lead agent name (interface:junto-project-working-mode-v0).
+
+    The lead is whoever a send to "coordinator" reaches, with the same
+    precedence as resolve_agent_name: a live agent NAMED "coordinator" first,
+    else the live agent holding the "coordinator" alias. Retired rows never
+    count. ONE query for any number of projects (list calls this once, not per
+    row). A project with no holder is absent from the map (reader -> null).
+    Not stored anywhere: the alias stays the single source of truth.
+    """
+    filt: dict = {
+        "$or": [{"name": LEAD_ALIAS}, {"aliases": LEAD_ALIAS}],
+        "tier": {"$ne": "retired"},
+    }
+    if project_names is not None:
+        filt["project"] = {"$in": list(project_names)}
+    leads: Dict[str, str] = {}
+    by_name: Dict[str, str] = {}
+    for row in db.registered_agents.find(filt, {"project": 1, "name": 1}):
+        proj, agent_name = row.get("project"), row.get("name")
+        if not proj or not agent_name:
+            continue
+        if agent_name == LEAD_ALIAS:
+            by_name[proj] = agent_name
+        elif proj not in leads or agent_name < leads[proj]:
+            # Alias uniqueness makes >1 holder impossible for new writes;
+            # pick deterministically if a legacy pair predates the check.
+            leads[proj] = agent_name
+    leads.update(by_name)
+    return leads
+
+
 @mcp.tool()
 async def memory_project(
     session_id: str,
@@ -162,6 +199,9 @@ async def memory_project(
     spec_name: str = None,
     force: bool = False,
     aliases: List[str] = None,
+    stack: List[str] = None,
+    profile: Dict = None,
+    working_mode: str = None,
     ctx: Context = None
 ) -> str:
     """
@@ -184,10 +224,27 @@ async def memory_project(
         Required: name (project), owner (agent name to contact for cross-project
         access, permission grants, ownership/governance decisions)
 
-    action="get" - View project details and all registered agents
+    action="set_stack" - Set the project's tech stack (admin only;
+        design:agent-roles-v0). Agents in a technical role inherit it as their
+        `tech` unless they pass tech= at start_session.
+        Required: name (project), stack (list, e.g. ["csharp","typescript"];
+        [] clears)
+
+    action="set_mode" - Set how Tom works with the project (admin only;
+        interface:junto-project-working-mode-v0). "team" = Tom talks to every
+        agent; "coordinator" = Tom works through one lead (the agent a send to
+        "coordinator" reaches). v0 is a label only: routing, delivery and push
+        do not change.
+        Required: name (project), working_mode ("team" | "coordinator")
+
+    action="get" - View project details and all registered agents. Also
+        returns working_mode ("team" when unset) and lead (agent name or null).
+        Effective mode is "coordinator" only if working_mode == "coordinator"
+        AND lead is not null; otherwise "team".
         Required: name
 
-    action="list" - List all registered projects
+    action="list" - List all registered projects (each row carries
+        working_mode and lead, as on get)
 
     action="delete" - Delete a project (human/admin only)
         Required: name
@@ -221,7 +278,7 @@ async def memory_project(
         decommission also accepts force=True to proceed while the agent
         still owns non-state specs (freezes the estate knowingly).
         Required: name (project), agent (agent name)
-        Optional: role_description, tier, path_patterns
+        Optional: role_description, tier, path_patterns, profile
 
     Args:
         session_id: Your session ID
@@ -241,6 +298,14 @@ async def memory_project(
             separate action (see decommission).
         purpose: For add_agent/update_agent — a short why-this-agent-exists note,
             useful for temp agents whose reason for being is time-bounded.
+        stack: For set_stack — the project's technologies.
+        working_mode: For set_mode — "team" or "coordinator".
+        profile: For update_agent — the agent profile (design:agent-roles-v0
+            §2): {roles, tech, runtime{harness, backend, base_url, model_map,
+            api_key_ref}, context_budget, schedule, machine, working_dir,
+            delivery}. Replaces the stored profile; {} clears it. roles/tech
+            here are used when the agent's start_session omits them. Never
+            put a secret in it (api_key_ref is a reference).
     """
     error = require_session(session_id)
     if error:
@@ -330,6 +395,51 @@ async def memory_project(
             "owner": owner
         })
 
+    # -- SET_STACK --
+    elif action == "set_stack":
+        if not name or stack is None:
+            return json.dumps({"error": "name (project) and stack (list) required for set_stack"})
+        project_name = name.lower().replace("-", "_").replace(" ", "_")
+        if not _caller_is_admin(project_name):
+            return json.dumps({"error": f"Permission denied. Only project admins can set the stack. You are '{caller}'."})
+        from shared_memory.roles import TECH_ALIASES, normalize_names
+        clean_stack, alias_notes = normalize_names(stack, TECH_ALIASES)
+        result = db.projects.update_one(
+            {"name": project_name},
+            {"$set": {"stack": clean_stack, "updated_at": now}}
+        )
+        if result.matched_count == 0:
+            return json.dumps({"error": f"Project '{project_name}' not found"})
+        out = {"status": "stack_set", "project": project_name, "stack": clean_stack}
+        if alias_notes:
+            out["aliases_applied"] = alias_notes
+        return json.dumps(out)
+
+    # -- SET_MODE --
+    elif action == "set_mode":
+        if not name or working_mode is None:
+            return json.dumps({"error": "name (project) and working_mode required for set_mode"})
+        project_name = name.lower().replace("-", "_").replace(" ", "_")
+        if not _caller_is_admin(project_name):
+            return json.dumps({"error": f"Permission denied. Only project admins can set the working mode. You are '{caller}'."})
+        mode = str(working_mode).strip().lower()
+        if mode not in WORKING_MODES:
+            return json.dumps({"error": f"Unknown working_mode {working_mode!r}. Allowed: {', '.join(WORKING_MODES)}"})
+        result = db.projects.update_one(
+            {"name": project_name},
+            {"$set": {"working_mode": mode, "updated_at": now}}
+        )
+        if result.matched_count == 0:
+            return json.dumps({"error": f"Project '{project_name}' not found"})
+        lead = resolve_project_leads(db, [project_name]).get(project_name)
+        out = {"status": "mode_set", "project": project_name,
+               "working_mode": mode, "lead": lead}
+        if mode == "coordinator" and lead is None:
+            out["warning"] = (f"No agent answers to '{LEAD_ALIAS}' in {project_name}, "
+                              "so readers treat it as team until one does "
+                              "(start_session aliases=[\"coordinator\"]).")
+        return json.dumps(out)
+
     # -- GET --
     elif action == "get":
         if not name:
@@ -357,6 +467,9 @@ async def memory_project(
             "display_name": project.get("display_name", project_name),
             "admins": project.get("admins", []),
             "owner": project.get("owner"),
+            **({"stack": project["stack"]} if project.get("stack") else {}),
+            "working_mode": project.get("working_mode") or DEFAULT_WORKING_MODE,
+            "lead": resolve_project_leads(db, [project_name]).get(project_name),
             "created_by": project.get("created_by"),
             "agent_count": len(agents),
             "agents": agents
@@ -365,6 +478,7 @@ async def memory_project(
     # -- LIST --
     elif action == "list":
         projects = list(db.projects.find().sort("name", 1))
+        leads = resolve_project_leads(db, [p["name"] for p in projects])
         results = []
         for proj in projects:
             agent_count = db.registered_agents.count_documents({"project": proj["name"]})
@@ -373,6 +487,8 @@ async def memory_project(
                 "display_name": proj.get("display_name", proj["name"]),
                 "admins": proj.get("admins", []),
                 "owner": proj.get("owner"),
+                "working_mode": proj.get("working_mode") or DEFAULT_WORKING_MODE,
+                "lead": leads.get(proj["name"]),
                 "agent_count": agent_count,
                 "created_at": proj["created_at"].isoformat() if proj.get("created_at") else None
             })
@@ -538,6 +654,12 @@ async def memory_project(
             update_fields["sunset"] = sunset
         if purpose is not None:
             update_fields["purpose"] = purpose
+        if profile is not None:
+            from shared_memory.roles import clean_profile, load_registry
+            clean, perr = clean_profile(profile, load_registry(db))
+            if perr:
+                return json.dumps({"error": perr})
+            update_fields["profile"] = clean
         # Coordinator-side alias management (backlog_00c137c09daa): same
         # persist path as start_session's self-declared aliases, same
         # collision checks. None = untouched; [] = clear.
@@ -802,4 +924,4 @@ async def memory_project(
         })
 
     else:
-        return json.dumps({"error": f"Unknown action '{action}'. Must be one of: create, get, list, set_owner, delete, add_agent, remove_agent, update_agent, decommission, transfer_spec"})
+        return json.dumps({"error": f"Unknown action '{action}'. Must be one of: create, get, list, set_owner, set_stack, set_mode, delete, add_agent, remove_agent, update_agent, decommission, transfer_spec"})

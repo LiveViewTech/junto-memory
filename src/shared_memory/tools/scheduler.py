@@ -26,13 +26,19 @@ from typing import Optional
 
 from shared_memory.app import mcp
 from shared_memory.clients import get_mongo
-from shared_memory.config import MESSAGE_CATEGORIES, MESSAGE_PRIORITIES
+from shared_memory.config import (
+    ACTION_CATEGORIES,
+    MESSAGE_CATEGORIES,
+    MESSAGE_INFO_TTL_HOURS,
+    MESSAGE_PRIORITIES,
+)
 from shared_memory.helpers import (
     normalize_project,
     parse_timestamp,
     require_session,
     utc_now,
 )
+from shared_memory.op_log import emit_op_log
 from shared_memory.state import active_sessions
 
 log = logging.getLogger(__name__)
@@ -44,12 +50,6 @@ SCANNER_TICK_SECONDS = 30
 # Matches "+30s", "+5m", "+2h", "+1d". Anchored so partial strings don't slip through.
 _RELATIVE_RE = re.compile(r"^\+(\d+)([smhd])$")
 
-# Mirrors messaging._DESTRUCTIVE_KEYWORDS so a scheduled "rm -rf" or "git push
-# --force" forces require_human=true at materialization, just like a live send.
-_DESTRUCTIVE_KEYWORDS = re.compile(
-    r"\b(DELETE|DROP|TRUNCATE|deploy|production|git push --force|rm -rf)\b",
-    re.IGNORECASE,
-)
 
 
 def _parse_deliver_at(value: str, now: datetime) -> Optional[datetime]:
@@ -304,7 +304,16 @@ async def _materialize_one(db, sched_doc: dict) -> Optional[str]:
     and gets retried on the next tick).
     """
     # Local import: avoid module-load cycles via tools/__init__.py.
-    from shared_memory.tools.messaging import _build_announce_packet, _notify_inbox_for_send
+    # The SAME pattern as a live send (messaging._DESTRUCTIVE_KEYWORDS), so a
+    # scheduled "rm -rf" / "git push --force" / "DROP TABLE" forces
+    # require_human. A private copy here kept the old loose regex (bare
+    # deploy/production, any case) after messaging's was tightened
+    # (backlog_6bcf2d646772), flagging every reminder that mentioned a deploy.
+    from shared_memory.tools.messaging import (
+        _DESTRUCTIVE_KEYWORDS,
+        _build_announce_packet,
+        _notify_inbox_for_send,
+    )
 
     agent = sched_doc["agent_instance"]
     project = sched_doc["agent_project"]
@@ -313,6 +322,7 @@ async def _materialize_one(db, sched_doc: dict) -> Optional[str]:
 
     now = utc_now()
     message_id = f"msg_{uuid.uuid4().hex[:12]}"
+    category = sched_doc.get("category", "info")
     msg_doc = {
         "_id": message_id,
         "to_instance": agent,
@@ -322,7 +332,7 @@ async def _materialize_one(db, sched_doc: dict) -> Optional[str]:
         "from_session": sched_doc.get("created_by_session"),
         "message": body,
         "priority": sched_doc.get("priority", "normal"),
-        "category": sched_doc.get("category", "info"),
+        "category": category,
         "reply_to": None,
         "in_response_to": None,
         # Self-message at chain depth 0 — sender == recipient, no auto-reply loop.
@@ -344,12 +354,31 @@ async def _materialize_one(db, sched_doc: dict) -> Optional[str]:
         "delivered_at": None,
         "received_at": None,
         "completed_at": None,
+        # Same differential TTL as memory_send_message: info ages out in 48h, an
+        # unacked action never ages (it gets created+7d only when it reaches a
+        # terminal state). Without this the doc had NO expire_at, so it never
+        # expired until the next boot's backfill gave it created+7d — wrong for
+        # info (piled-up keepalive FYIs) and for actions (an unacked task vanished).
+        "expire_at": (now + timedelta(hours=MESSAGE_INFO_TTL_HOURS)
+                      if category not in ACTION_CATEGORIES else None),
     }
     try:
         db.messages.insert_one(msg_doc)
     except Exception as e:
         log.error("scheduler: message insert failed for sched_id=%s: %s", sched_doc["_id"], e)
         return None
+
+    # op_log row, like a live send (learning_85acaaeb750849b4: this path used to
+    # skip it, so a cited reminder id looked like a bad id once its doc aged
+    # out). Best-effort: emit_op_log never raises.
+    emit_op_log(
+        db,
+        op_type="message.sent",
+        actor={"agent": agent, "project": project,
+               "session_id": sched_doc.get("created_by_session")},
+        ref={"collection": "messages", "doc_id": message_id},
+        payload=msg_doc,
+    )
 
     try:
         # Server-authoritative delivery §E: content-push the announce (None for

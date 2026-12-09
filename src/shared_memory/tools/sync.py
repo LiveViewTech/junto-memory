@@ -48,12 +48,17 @@ from shared_memory.clients import get_chroma, get_mongo
 from shared_memory.config import ORIGIN_SERVER_ID
 from shared_memory.helpers import require_session, utc_now_iso
 from shared_memory.op_log import (
+    LOCAL_ONLY_OP_TYPES,
     OPLOG_COLLECTION,
     OPLOG_SCHEMA_VERSION,
     claim_or_verify_state_owner,
     is_valid_op_type,
 )
+from shared_memory.roles import SCOPED_COLLECTION
 from shared_memory.state import active_sessions
+
+# Chroma collections whose ops never replicate (design:agent-roles-v0 §6c).
+LOCAL_ONLY_COLLECTIONS = frozenset({SCOPED_COLLECTION})
 
 log = logging.getLogger(__name__)
 
@@ -112,7 +117,11 @@ def _pull_op_log(
 
     for origin in sorted(known_origins):
         cur = int(cursors.get(origin, 0))
-        query: Dict[str, Any] = {"origin": origin, "seq": {"$gt": cur}}
+        query: Dict[str, Any] = {"origin": origin, "seq": {"$gt": cur},
+                                 "op_type": {"$nin": sorted(LOCAL_ONLY_OP_TYPES)},
+                                 # Role/tech-scoped records stay on this server
+                                 # in v0 (design:agent-roles-v0 §6c).
+                                 "ref.collection": {"$nin": sorted(LOCAL_ONLY_COLLECTIONS)}}
 
         if projects:
             query["$or"] = [
@@ -404,6 +413,25 @@ async def _push_ops(
             rejected_count += 1
             continue
 
+        # ── Local-only types (backlog) never replicate ──
+        if op["op_type"] in LOCAL_ONLY_OP_TYPES:
+            results.append({
+                "op_id": op["_id"],
+                "disposition": "rejected",
+                "reason": f"local_only: {op['op_type']} is not replicated",
+            })
+            rejected_count += 1
+            continue
+        _ref_coll = (op.get("ref") or {}).get("collection")
+        if _ref_coll in LOCAL_ONLY_COLLECTIONS:
+            results.append({
+                "op_id": op["_id"],
+                "disposition": "rejected",
+                "reason": f"local_only: collection {_ref_coll} is not replicated",
+            })
+            rejected_count += 1
+            continue
+
         # ── Self-origin reject (loop prevention) ──
         if op["origin"] == origin_server_id:
             results.append({
@@ -666,6 +694,8 @@ async def _apply_function_registered(db, chroma, op):
         metadata["prefer_over"] = payload["prefer_over"]
     if payload.get("requires"):
         metadata["requires"] = json.dumps(payload["requires"])
+    if payload.get("tags"):
+        metadata["tags"] = json.dumps(payload["tags"])
 
     doc_parts = [
         f"# Function: {name}",
@@ -939,6 +969,10 @@ async def _apply_store_tagged(db, chroma, op):
                   "archive_reason", "restored_at", "restored_by"):
         if payload.get(field) is not None:
             metadata[field] = payload[field]
+    # memory_update_tags carries the full post-edit tag list
+    # (interface:knowledge-versioning-v0).
+    if isinstance(payload.get("tags"), list):
+        metadata["tags"] = json.dumps(payload["tags"])
     await coll.update(ids=[ref["doc_id"]], metadatas=[metadata])
     return {"disposition": "applied"}
 

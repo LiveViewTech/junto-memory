@@ -66,6 +66,12 @@ OP_TYPES = (
 
 _OP_TYPE_SET = frozenset(OP_TYPES)
 
+# Logged locally (audit + restore trail) but NEVER replicated: memory_sync_pull
+# leaves them out and memory_sync_push rejects them. Backlog items and their
+# comments stay on the box that holds them (Tom, 2026-11-04;
+# interface:backlog-ideas-comments-v0). Comments have no op type at all.
+LOCAL_ONLY_OP_TYPES = frozenset({"backlog.added", "backlog.updated"})
+
 
 class OpLogError(Exception):
     """Raised when an op-log invariant is violated."""
@@ -101,6 +107,11 @@ def ensure_op_log_indexes(db) -> None:
     )
     op_log.create_index([("ts", ASCENDING)])
     op_log.create_index([("op_type", ASCENDING)])
+    # state_pointers: existence/home-collection lookups by doc id, and reply
+    # lookups by parent message (interface:state-pointer-check-v0).
+    op_log.create_index([("op_type", ASCENDING), ("ref.doc_id", ASCENDING)])
+    op_log.create_index([("payload.in_response_to", ASCENDING)], sparse=True,
+                        name="payload_in_response_to_sparse")
     op_log.create_index(
         [("intent_id", ASCENDING)],
         sparse=True,

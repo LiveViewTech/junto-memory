@@ -37,7 +37,7 @@ class _FakeCollection:
             raise Exception("duplicate _id")
         self.docs[doc["_id"]] = dict(doc)
 
-    def find_one(self, query):
+    def find_one(self, query, projection=None):
         for d in self.docs.values():
             if self._match(d, query):
                 return dict(d)
@@ -57,6 +57,9 @@ class _FakeCollection:
 class _FakeDB:
     def __init__(self):
         self.skills = _FakeCollection()
+        self.registered_agents = _FakeCollection()
+        self.agent_directory = _FakeCollection()
+        self.projects = _FakeCollection()
 
 
 @pytest.fixture
@@ -163,7 +166,7 @@ def test_list_scope_and_ranking(db):
     import json
     # role-scoped draft, dir-scoped active+pinned, unscoped draft
     _reg(name="a-unscoped")
-    _reg(name="b-role", role="et-engine")
+    _reg(name="b-role", role="qa")
     _reg(name="c-dir", directory="eval/")
     _run(sk.memory_confirm_skill(session_id="s_owner", name_or_id="c-dir", project="junto"))
     _run(sk.memory_pin_skill(session_id="s_owner", name_or_id="c-dir", project="junto"))
@@ -174,15 +177,15 @@ def test_list_scope_and_ranking(db):
     assert out["skills"][0]["name"] == "c-dir"
     assert out["skills"][0]["pin"] is True
 
-    # role filter: et-engine returns role-agnostic + et-engine, excludes none here
+    # role filter: qa returns role-agnostic + qa, excludes none here
     out_role = json.loads(_run(sk.memory_list_skills(
-        session_id="s_owner", project="junto", role="et-engine")))
+        session_id="s_owner", project="junto", role="qa")))
     names = {s["name"] for s in out_role["skills"]}
     assert "b-role" in names and "a-unscoped" in names
 
-    # role filter for a different role excludes the et-engine-scoped one
+    # role filter for a different role excludes the qa-scoped one
     out_other = json.loads(_run(sk.memory_list_skills(
-        session_id="s_owner", project="junto", role="et-qa")))
+        session_id="s_owner", project="junto", role="coder")))
     names_other = {s["name"] for s in out_other["skills"]}
     assert "b-role" not in names_other
     assert "a-unscoped" in names_other
@@ -253,8 +256,12 @@ def test_surfacing_directory_scope(db):
 
 
 def test_surfacing_role_scope(db):
-    _reg(name="engine-only", role="et-engine")
-    _activate("engine-only")
+    # A LEGACY row (role = an instance name, written before registry checks);
+    # new registrations can't create one, but unmigrated rows still match.
+    db.skills.insert_one({
+        "_id": "skill_legacy", "name": "engine-only", "trigger": "t",
+        "project": "junto", "status": "active", "updated": "2026-01-01",
+        "scope": {"project": "junto", "role": "et-engine"}})
     _reg(name="all-roles")
     _activate("all-roles")
     # match by instance name
@@ -350,3 +357,81 @@ def test_scope_matcher_strict_raises_but_besteffort_swallows(db, monkeypatch):
     assert sk._active_scope_matched_docs("junto") == []          # best-effort
     with pytest.raises(Exception):
         sk._active_scope_matched_docs("junto", strict=True)      # fail-loud
+
+
+# --- role registry + agent scope (design:agent-roles-v0 §5, P2) -------------
+def _agent(db, name, project="junto", **row):
+    db.registered_agents.insert_one({"_id": f"{project}:{name}", "project": project,
+                                     "name": name, **row})
+
+
+def test_register_role_resolves_to_registry_name(db):
+    r = _reg(role="QA")
+    assert "error" not in r and "scope_note" not in r
+    assert db.skills.find_one({"_id": r["id"]})["scope"]["role"] == "qa"
+
+
+def test_register_unknown_role_refused(db):
+    r = _reg(role="not-a-role")
+    assert "unknown role" in r["error"]
+    assert db.skills.docs == {}
+
+
+def test_register_agent_name_role_becomes_agent_scope(db):
+    _agent(db, "et-engine")
+    r = _reg(role="et-engine")
+    sc = db.skills.find_one({"_id": r["id"]})["scope"]
+    assert sc["role"] is None and sc["agent"] == "et-engine"
+    assert "agent scope" in r["scope_note"]
+
+
+def test_register_agent_scope_needs_project(db):
+    r = _reg(project="", agent="et-engine")
+    assert "needs a project" in r["error"]
+
+
+def test_agent_scope_surfaces_only_to_that_agent(db):
+    _reg(name="mine", agent="et-engine")
+    _activate("mine")
+    _reg(name="all")
+    _activate("all")
+    mine = {s["name"] for s in sk.get_scope_matched_skills("junto", "et-engine")}
+    other = {s["name"] for s in sk.get_scope_matched_skills(
+        "junto", "memory", role_description="talks to et-engine")}
+    assert mine == {"mine", "all"}
+    assert other == {"all"}
+
+
+def test_export_reads_agent_roles_from_directory(db):
+    _reg(name="qa-skill", role="qa")
+    _activate("qa-skill")
+    _reg(name="plain")
+    _activate("plain")
+    names = lambda r: {s["name"] for s in r["skills"]}  # noqa: E731
+    assert names(sk.build_skill_export("junto", role="memory")) == {"plain"}
+    db.agent_directory.insert_one({"_id": "d1", "project": "junto", "instance": "memory",
+                                   "roles": ["qa"], "tech": []})
+    assert names(sk.build_skill_export("junto", role="memory")) == {"qa-skill", "plain"}
+    # explicit roles win over the directory row; unknown roles are dropped
+    assert names(sk.build_skill_export("junto", role="memory",
+                                       roles=["coder", "nope"])) == {"plain"}
+
+
+def test_export_falls_back_to_profile_when_no_directory_row(db):
+    _reg(name="qa-skill", role="qa")
+    _activate("qa-skill")
+    _agent(db, "memory", profile={"roles": ["tester"]})  # alias -> qa
+    out = sk.build_skill_export("junto", role="memory")
+    assert {s["name"] for s in out["skills"]} == {"qa-skill"}
+
+
+def test_export_tool_uses_session_roles(db):
+    import json
+    _reg(name="qa-skill", role="qa")
+    _activate("qa-skill")
+    active_sessions["s_owner"]["roles"] = ["qa"]
+    out = json.loads(_run(sk.memory_export_skills(session_id="s_owner")))
+    assert [s["name"] for s in out["skills"]] == ["qa-skill"]
+    # another agent's export does not borrow the caller's roles
+    out = json.loads(_run(sk.memory_export_skills(session_id="s_owner", role="other")))
+    assert out["count"] == 0

@@ -63,17 +63,13 @@
     <button data-tab="overview" class="active">Overview</button>
     <button data-tab="settings">Settings</button>
     <button data-tab="agents">Agents</button>
+    <button data-tab="roles">Roles</button>
     <button data-tab="alerts">Alerts</button>
     <button data-tab="tasks">Local tasks</button>
     <button data-tab="connections">Connections</button>
     <button data-tab="changes">Change log</button>
   </nav>
-  <div class="login">
-    <span id="who">read-only</span>
-    <input id="key" type="password" placeholder="owner API key" size="18">
-    <button class="btn" id="login">Unlock edits</button>
-    <button class="btn hidden" id="logout">Lock</button>
-  </div>
+  <div class="login"><span id="juntoAccount"></span></div>
 </header>
 
 <main>
@@ -91,6 +87,11 @@
   </section>
 
   <section id="tab-agents" class="hidden"><div class="panel"><h2>Agents</h2><div class="scroll" id="agents"></div></div></section>
+  <section id="tab-roles" class="hidden">
+    <p class="muted">Roles are a fixed list: an agent can only hold a role listed here, and only an owner adds one. Give an agent a role on the Agents tab; it applies at that agent's next session start. Tech names are open; odd ones are flagged below for review.</p>
+    <div class="panel"><h2>Roles</h2><div class="scroll" id="roles"></div><div id="role-add" style="margin-top:10px"></div></div>
+    <div class="panel"><h2>Tech in use</h2><div class="scroll" id="tech"></div></div>
+  </section>
   <section id="tab-alerts" class="hidden">
     <div class="toolbar"><label><input type="checkbox" id="all-alerts"> include acknowledged</label></div>
     <div class="panel"><h2>Alerts</h2><div class="scroll" id="alerts"></div></div>
@@ -110,6 +111,7 @@
 </main>
 <div id="toast"></div>
 
+<script src="/ui/account.js"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 function esc(s) { if (s == null) return ''; return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
@@ -123,28 +125,10 @@ function age(iso) {
 function fmt(v) { if (v === null || v === undefined) return '<span class="muted">—</span>'; if (v === '') return '<span class="muted">""</span>'; return esc(JSON.stringify(v)); }
 function toast(msg, bad) { const t = $('toast'); t.textContent = msg; t.style.borderColor = bad ? 'var(--red)' : 'var(--green)'; t.style.display = 'block'; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', 4000); }
 
-// API key lives only in this tab's sessionStorage; storage may be unavailable.
-let KEY = null; let CAN_WRITE = false;
-try { KEY = sessionStorage.getItem('junto_admin_key'); } catch (e) {}
-async function api(path, opts = {}) {
-  const headers = opts.headers || {};
-  if (KEY) headers['Authorization'] = 'Bearer ' + KEY;
-  if (opts.body) headers['Content-Type'] = 'application/json';
-  const r = await fetch(path, { ...opts, headers });
-  let data; try { data = await r.json(); } catch (e) { data = { error: 'HTTP ' + r.status }; }
-  if (!r.ok && !data.error) data.error = 'HTTP ' + r.status;
-  return data;
-}
-async function checkLogin() {
-  if (!KEY) { CAN_WRITE = false; $('who').textContent = 'read-only'; $('logout').classList.add('hidden'); return; }
-  const me = await api('/admin/api/whoami');
-  if (me.error) { toast('Key rejected: ' + me.error, true); KEY = null; try { sessionStorage.removeItem('junto_admin_key'); } catch (e) {} CAN_WRITE = false; $('who').textContent = 'read-only'; return; }
-  CAN_WRITE = !!me.can_write;
-  $('who').textContent = me.name + ' (' + me.role + ')' + (CAN_WRITE ? '' : ' · not owner: read-only');
-  $('logout').classList.remove('hidden');
-}
-$('login').onclick = async () => { KEY = $('key').value.trim(); $('key').value = ''; try { sessionStorage.setItem('junto_admin_key', KEY); } catch (e) {} await checkLogin(); render(); };
-$('logout').onclick = async () => { KEY = null; try { sessionStorage.removeItem('junto_admin_key'); } catch (e) {} await checkLogin(); render(); };
+// Login (password cookie or API key) is the shared account widget: /ui/account.js.
+let CAN_WRITE = false;
+const api = (path, opts) => JuntoUI.api(path, opts);
+JuntoUI.onChange(me => { CAN_WRITE = !!(me && me.can_write); render(); });
 
 let TAB = 'overview';
 document.querySelectorAll('#tabs button').forEach(b => b.onclick = () => {
@@ -227,7 +211,8 @@ async function resetKey(section, key) {
 async function renderAgents() {
   const d = await api('/admin/api/agents');
   if (d.error) { $('agents').innerHTML = esc(d.error); return; }
-  let html = '<table><thead><tr><th>Agent</th><th>Project</th><th>Context</th><th></th><th>Reported</th><th>Last seen</th><th>Idle-park</th><th>Role</th></tr></thead><tbody>';
+  if (CAN_WRITE && !ROLE_NAMES) { const r = await api('/admin/api/roles'); ROLE_NAMES = (r.roles || []).filter(x => x.status === 'active').map(x => x.name); }
+  let html = '<table><thead><tr><th>Agent</th><th>Project</th><th>Context</th><th></th><th>Reported</th><th>Last seen</th><th>Idle-park</th><th>Roles</th><th>Tech</th><th>Description</th></tr></thead><tbody>';
   for (const a of d.agents) {
     const pct = a.context_pct ?? null;
     const color = pct == null ? 'var(--muted)' : pct >= 80 ? 'var(--red)' : pct >= 50 ? 'var(--yellow)' : 'var(--green)';
@@ -235,9 +220,86 @@ async function renderAgents() {
     html += '<tr><td class="k">' + esc(a.instance) + '</td><td>' + esc(a.project) + '</td><td>' + ctx + '</td>' +
             '<td><div class="bar"><div style="width:' + (pct || 0) + '%;background:' + color + '"></div></div></td>' +
             '<td class="muted">' + age(a.context_reported_at) + '</td><td class="muted">' + age(a.last_seen) + '</td>' +
-            '<td>' + esc(a.idle_park) + '</td><td class="desc">' + esc((a.role || '').slice(0, 90)) + '</td></tr>';
+            '<td>' + esc(a.idle_park) + '</td><td style="white-space:nowrap">' + roleCell(a) + '</td><td class="muted">' + esc((a.tech || []).join(', ')) +
+            '</td><td class="desc">' + esc((a.role || '').slice(0, 90)) + '</td></tr>';
   }
   $('agents').innerHTML = html + '</tbody></table>';
+}
+let ROLE_NAMES = null;
+function roleCell(a) {
+  const prof = a.profile_roles || [];
+  const live = (a.roles || []).join(', ');
+  const pending = a.profile_roles && prof.join(',') !== (a.roles || []).join(',') ? ' <span class="pill warn" title="set in profile; applies at next session start">next: ' + esc(prof.join(', ') || 'none') + '</span>' : '';
+  if (!CAN_WRITE || !a.registered) return esc(live || '—') + pending;
+  const id = 'ar_' + (a.project + '__' + a.instance).replace(/[^a-z0-9_]/gi, '_');
+  const cur = prof[0] || '';
+  return '<select id="' + id + '" onchange="setAgentRole(\'' + esc(a.project) + '\',\'' + esc(a.instance) + '\',\'' + id + '\')"><option value="">' + (live ? esc(live) : '— none —') + '</option>' +
+         ROLE_NAMES.map(n => '<option' + (n === cur ? ' selected' : '') + '>' + esc(n) + '</option>').join('') + '<option value="__clear">(clear)</option></select>' + pending;
+}
+async function setAgentRole(project, agent, id) {
+  const v = $(id).value; if (!v) return;
+  const roles = v === '__clear' ? [] : [v];
+  const r = await api('/admin/api/agents/roles', { method: 'POST', body: JSON.stringify({ project, agent, roles }) });
+  if (r.error) toast(r.error, true); else toast(agent + '@' + project + ': ' + (roles[0] || 'no role') + ' (next session)');
+  renderAgents();
+}
+
+async function renderRoles() {
+  const d = await api('/admin/api/roles');
+  if (d.error) { $('roles').innerHTML = esc(d.error); return; }
+  ROLE_NAMES = (d.roles || []).filter(x => x.status === 'active').map(x => x.name);
+  let html = '<table><thead><tr><th>Role</th><th>Description</th><th>Aliases</th><th>Technical</th><th>Status</th><th>' + (CAN_WRITE ? 'Change' : '') + '</th></tr></thead><tbody>';
+  for (const r of d.roles || []) {
+    const k = 'role_' + r.name.replace(/[^a-z0-9]/gi, '_');
+    let act = '';
+    if (CAN_WRITE) {
+      act = '<button class="btn" onclick="editRole(\'' + esc(r.name) + '\')">Edit</button> ' +
+            (r.status === 'active' ? '<button class="btn" onclick="roleAction(\'retire\',\'' + esc(r.name) + '\')">Retire</button>'
+                                   : '<button class="btn" onclick="roleAction(\'reactivate\',\'' + esc(r.name) + '\')">Reactivate</button>');
+    }
+    html += '<tr id="' + k + '"><td class="k">' + esc(r.name) + '</td><td class="desc">' + esc(r.description) + '</td><td class="muted">' + esc((r.aliases || []).join(', ')) +
+            '</td><td>' + (r.technical === false ? 'no' : 'yes') + '</td><td><span class="pill ' + (r.status === 'active' ? 'ok' : 'bad') + '">' + esc(r.status) + '</span></td><td style="white-space:nowrap">' + act + '</td></tr>';
+  }
+  $('roles').innerHTML = html + '</tbody></table>';
+  $('role-add').innerHTML = CAN_WRITE ? '<input id="nr_name" placeholder="new role" size="12"> <input id="nr_desc" placeholder="one-line description" size="40"> ' +
+    '<input id="nr_alias" placeholder="aliases, comma separated" size="24"> <label><input type="checkbox" id="nr_tech" checked> technical</label> ' +
+    '<button class="btn" onclick="addRole()">Add role</button>' : '<span class="muted">Log in as an owner to add or change roles.</span>';
+  const t = d.tech || [];
+  if (!t.length) { $('tech').innerHTML = '<p class="muted">No tech names in use yet.</p>'; return; }
+  let th = '<table><thead><tr><th>Tech</th><th>Flag</th><th>Uses</th><th>Where</th></tr></thead><tbody>';
+  for (const x of t) {
+    const flag = !x.flag ? '<span class="pill ok">ok</span>' : x.flag.startsWith('near:') ? '<span class="pill warn">looks like ' + esc(x.flag.slice(5)) + '</span>' : '<span class="pill warn">unknown</span>';
+    const where = Object.entries(x.used_by || {}).map(([k, v]) => esc(k) + ': ' + esc(v.join(', '))).join('<br>');
+    th += '<tr><td class="k">' + esc(x.name) + '</td><td>' + flag + '</td><td>' + esc(x.count) + '</td><td class="desc">' + where + '</td></tr>';
+  }
+  $('tech').innerHTML = th + '</tbody></table>';
+}
+async function addRole() {
+  const name = $('nr_name').value.trim(), description = $('nr_desc').value.trim();
+  if (!name || !description) { toast('A new role needs a name and a description', true); return; }
+  const r = await api('/admin/api/roles', { method: 'POST', body: JSON.stringify({ action: 'add', name, description, aliases: $('nr_alias').value, technical: $('nr_tech').checked }) });
+  if (r.error) toast(r.error, true); else toast('Added role ' + name);
+  renderRoles();
+}
+function editRole(name) {
+  api('/admin/api/roles').then(d => {
+    const r = (d.roles || []).find(x => x.name === name); if (!r) return;
+    const k = 'role_' + name.replace(/[^a-z0-9]/gi, '_'); const row = $(k);
+    row.innerHTML = '<td class="k">' + esc(name) + '</td><td><input id="' + k + '_d" size="40" value="' + esc(r.description) + '"></td><td><input id="' + k + '_a" size="24" value="' + esc((r.aliases || []).join(', ')) + '"></td>' +
+      '<td><input type="checkbox" id="' + k + '_t"' + (r.technical === false ? '' : ' checked') + '></td><td></td><td><button class="btn" onclick="saveRole(\'' + esc(name) + '\')">Save</button> <button class="btn" onclick="renderRoles()">Cancel</button></td>';
+  });
+}
+async function saveRole(name) {
+  const k = 'role_' + name.replace(/[^a-z0-9]/gi, '_');
+  const r = await api('/admin/api/roles', { method: 'POST', body: JSON.stringify({ action: 'update', name, description: $(k + '_d').value, aliases: $(k + '_a').value, technical: $(k + '_t').checked }) });
+  if (r.error) toast(r.error, true); else toast('Saved ' + name);
+  renderRoles();
+}
+async function roleAction(action, name) {
+  if (action === 'retire' && !confirm('Retire role ' + name + '? Agents holding it lose it at their next session; its learnings and guidelines stop surfacing.')) return;
+  const r = await api('/admin/api/roles', { method: 'POST', body: JSON.stringify({ action, name }) });
+  if (r.error) toast(r.error, true); else toast(name + ': ' + r.status);
+  renderRoles();
 }
 
 async function renderAlerts() {
@@ -364,9 +426,9 @@ async function revokeConn(name) {
 }
 
 function render() {
-  return ({ overview: renderOverview, settings: renderSettings, agents: renderAgents, alerts: renderAlerts, tasks: renderTasks, connections: renderConnections, changes: renderChanges })[TAB]();
+  return ({ overview: renderOverview, settings: renderSettings, agents: renderAgents, roles: renderRoles, alerts: renderAlerts, tasks: renderTasks, connections: renderConnections, changes: renderChanges })[TAB]();
 }
-checkLogin().then(render);
+JuntoUI.ready.then(me => { CAN_WRITE = !!(me && me.can_write); render(); });
 setInterval(() => { if (TAB === 'overview' || TAB === 'agents' || TAB === 'alerts' || TAB === 'tasks') render(); }, 30000);
 </script>
 </body>

@@ -6,7 +6,7 @@ import logging
 import re
 import uuid
 from datetime import timedelta
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Optional, Set
 
 from mcp.server.fastmcp import Context
 from mcp.shared.message import SessionMessage
@@ -14,7 +14,7 @@ from mcp.types import JSONRPCMessage, JSONRPCNotification
 from pydantic import AnyUrl
 from pymongo import ReturnDocument
 
-from shared_memory import push_control
+from shared_memory import push_control, task_events
 from shared_memory.app import mcp
 from shared_memory.audit import log_audit
 from shared_memory.auth import project_allowed, scoped_projects
@@ -107,24 +107,7 @@ def _recipient_idle_snapshot(db, to_project: str, to_instance: str):
     if db is None or not to_project or not to_instance or to_instance == "*":
         return None
     proj = normalize_project(to_project)
-    # Mirror the recipient-side inbox match (see memory_get_messages): workers get
-    # direct-only; everyone else also matches broadcast (*). Project clause accepts
-    # the recipient's project plus legacy/empty-project broadcasts.
-    if to_instance.startswith("worker_"):
-        instance_match = {"to_instance": to_instance}
-    else:
-        instance_match = {"$or": [{"to_instance": to_instance}, {"to_instance": "*"}]}
-    project_match = {
-        "$or": [
-            {"to_project": proj},
-            {"to_project": {"$exists": False}},
-            {"to_project": ""},
-        ]
-    }
-    watermark = _get_messages_seen_through(db, proj, to_instance)
-    lane = _compute_lane_counts(
-        db, [instance_match, project_match], watermark=watermark, reader=to_instance
-    )
+    lane = inbox_lane_counts(db, proj, to_instance)
 
     last_seen = None
     try:
@@ -290,6 +273,28 @@ def _add_lane_fields(entry: Dict[str, Any]) -> None:
     entry["tier"] = tier
 
 
+def message_access_error(doc: Dict[str, Any], my_instance: str, my_project: str) -> Optional[str]:
+    """Why a NON-admin caller may not read `doc` by id, or None if they may.
+
+    The rule is an ADDRESSEE check (instance and project must both match, or
+    the message is a broadcast), not a role gate. The error names both
+    identities: the role-only wording made mis-registered agents (e.g. a
+    session that resolved to 'unknown') conclude the parameter is admin-only
+    (learning_cee188d6fe66d244, superseded by learning_1b6fda68b0e7f5ca).
+    Shared by memory_get_messages(message_id=) and memory_get_by_id(msg_*).
+    """
+    msg_to = doc.get("to_instance", doc.get("to", ""))
+    msg_project = doc.get("to_project", "")
+    who = (f" You are {my_instance}@{my_project}; this message is addressed to "
+           f"{msg_to}@{msg_project or '?'}. If that is you, your session is registered "
+           "under the wrong name or project: re-run memory_start_session.")
+    if msg_to != my_instance and msg_to != "*":
+        return "Permission denied. Only admins/coordinators can view other agents' messages." + who
+    if msg_project and msg_project != my_project:
+        return "Permission denied. Message belongs to a different project." + who
+    return None
+
+
 def _message_entry(doc: Dict[str, Any]) -> Dict[str, Any]:
     """Full single-message wire entry, lane fields stamped.
 
@@ -354,6 +359,32 @@ def _sort_messages_by_lane(messages: List[Dict[str, Any]]) -> None:
     messages.sort(key=lambda x: _LANE_TIER_RANK.get((x.get("lane"), x.get("tier")), 2))  # primary
 
 
+def inbox_lane_counts(db, project: str, instance: str) -> Dict[str, Any]:
+    """Lane counts for one agent's inbox, as its own next get_messages sees them.
+
+    Mirrors the recipient-side inbox match (see memory_get_messages): workers get
+    direct-only; everyone else also matches broadcast (*). The project clause
+    accepts the agent's project plus legacy/empty-project broadcasts. `project`
+    must already be normalized. Used by the idle snapshot and by
+    start_session(resume=true) (interface:start-session-resume-v0).
+    """
+    if instance.startswith("worker_"):
+        instance_match = {"to_instance": instance}
+    else:
+        instance_match = {"$or": [{"to_instance": instance}, {"to_instance": "*"}]}
+    project_match = {
+        "$or": [
+            {"to_project": project},
+            {"to_project": {"$exists": False}},
+            {"to_project": ""},
+        ]
+    }
+    watermark = _get_messages_seen_through(db, project, instance)
+    return _compute_lane_counts(
+        db, [instance_match, project_match], watermark=watermark, reader=instance
+    )
+
+
 def _compute_lane_counts(db, base_and: List[Dict[str, Any]], watermark=None,
                          reader=None) -> Dict[str, int]:
     """Server-side lane badge counts (interface:lanes-a-server-wire-v0).
@@ -416,7 +447,9 @@ def _compute_lane_counts(db, base_and: List[Dict[str, Any]], watermark=None,
             db.messages.find({"$and": base_and + [fyi_clause]})
                        .sort([("created_at", 1)]).limit(1)
         ), None)
-        oc = (oldest or {}).get("created_at")
+        # Mongo hands back NAIVE datetimes; utc_now() is aware. Normalize or
+        # the subtraction raises TypeError and the field is always null.
+        oc = parse_timestamp((oldest or {}).get("created_at"))
         if oc is not None:
             try:
                 fyi_oldest_age_hours = round(
@@ -571,6 +604,10 @@ def _mark_messages_read(db, message_ids, instance: str) -> None:
         )
     except Exception as e:  # pragma: no cover — defensive
         log.debug("read-state: mark-read failed for %s: %s", instance, e)
+        return
+    # Task boundary: the owner's first read of a task/blocker = `started`
+    # (interface:junto-task-boundary-v0; once per (message, owner)).
+    task_events.messages_read(db, message_ids, instance)
 
 
 def _advance_parent_obligation_on_reply(db, parent_id: str, replier: str, now) -> "str | None":
@@ -601,7 +638,8 @@ def _advance_parent_obligation_on_reply(db, parent_id: str, replier: str, now) -
     try:
         parent = db.messages.find_one(
             {"_id": parent_id},
-            {"category": 1, "to_instance": 1, "owner": 1, "obligation": 1},
+            {"category": 1, "to_instance": 1, "owner": 1, "obligation": 1,
+             "to_project": 1, "subject": 1},
         )
         if not parent:
             return None
@@ -622,6 +660,7 @@ def _advance_parent_obligation_on_reply(db, parent_id: str, replier: str, now) -
         # resolve branch ages the message out.
         if update.get("obligation") == "resolved":
             _set_action_message_expiry(db, parent_id)
+            task_events.message_answered(db, parent, owner)
         return update["obligation"]
     except Exception:
         return None
@@ -693,6 +732,26 @@ def _set_action_message_expiry(db, message_id):
         )
     except Exception:
         pass
+
+
+def find_duplicate_send(db, to_instance, to_project, from_instance, message,
+                        in_response_to, now):
+    """An identical send from the same sender to the same target in the last
+    5 minutes, or None.
+
+    The parent is part of the key: two DIFFERENT questions answered with the
+    same text ("4") are two replies, not a duplicate (coordinator@apron
+    msg_b07ab108777c). A send with no in_response_to only matches other
+    parentless sends (Mongo None matches a missing field).
+    """
+    return db.messages.find_one({
+        "to_instance": to_instance,
+        "to_project": to_project,
+        "from_instance": from_instance,
+        "message": message,
+        "in_response_to": in_response_to or None,
+        "created_at": {"$gte": now - timedelta(minutes=5)},
+    })
 
 
 @mcp.tool()
@@ -853,14 +912,9 @@ async def memory_send_message(
 
     # ── Dedup check ──
     # Reject identical messages to same target within 5 minutes
-    dedup_window = now - timedelta(minutes=5)
-    existing_msg = db.messages.find_one({
-        "to_instance": to_instance,
-        "to_project": normalized_project,
-        "from_instance": session_info["claude_instance"],
-        "message": message,
-        "created_at": {"$gte": dedup_window}
-    })
+    existing_msg = find_duplicate_send(
+        db, to_instance, normalized_project, session_info["claude_instance"],
+        message, in_response_to, now)
     if existing_msg:
         return json.dumps({
             "error": "Duplicate message detected. An identical message was sent to this target within the last 5 minutes.",
@@ -1289,12 +1343,9 @@ async def memory_get_messages(
             return json.dumps({"error": f"Message '{message_id}' not found"})
         # Non-admins can only see their own messages
         if not is_admin:
-            msg_to = doc.get("to_instance", doc.get("to", ""))
-            msg_project = doc.get("to_project", "")
-            if msg_to != my_instance and msg_to != "*":
-                return json.dumps({"error": "Permission denied. Only admins/coordinators can view other agents' messages."})
-            if msg_project and msg_project != my_project:
-                return json.dumps({"error": "Permission denied. Message belongs to a different project."})
+            denied = message_access_error(doc, my_instance, my_project)
+            if denied:
+                return json.dumps({"error": denied})
         # Body-pull marks read (build-plan task 2): fetching your OWN message's
         # body by id is a canonical read. Skip when an admin peeks at a message
         # addressed to someone else (don't mark read on their behalf).
@@ -1549,6 +1600,9 @@ async def memory_update_message_status(
         result = db.messages.update_one({"_id": message_id}, {"$set": obl_update})
         if result.matched_count == 0:
             return json.dumps({"error": f"Message not found: {message_id}"})
+        if status == "resolved":
+            task_events.message_completed(
+                db, message_id, active_sessions.get(session_id, {}).get("claude_instance"))
         # Stage-5 TTL: "resolved" is terminal → start the 7d expiry.
         if status == "resolved":
             _set_action_message_expiry(db, message_id)
@@ -1587,6 +1641,9 @@ async def memory_update_message_status(
         caller_instance = active_sessions.get(session_id, {}).get("claude_instance")
         if caller_instance:
             _mark_messages_read(db, [message_id], caller_instance)
+    elif status == "completed":
+        task_events.message_completed(
+            db, message_id, active_sessions.get(session_id, {}).get("claude_instance"))
 
     # Stage-5 TTL: ack/completion is terminal for an action message → start its
     # 7d expiry. "delivered" is NOT terminal (delivered ≠ acted-on).
@@ -1686,6 +1743,7 @@ async def memory_claim_message(
         return_document=ReturnDocument.AFTER,
     )
     if won is not None:
+        task_events.message_started(db, won, me)  # claim = `started` (task-boundary)
         try:
             log_audit("message.claimed", me, my_project,
                       {"message_id": message_id, "component": doc.get("component"),
@@ -1762,10 +1820,12 @@ async def memory_heartbeat(
     if db is None:
         return json.dumps({"error": "MongoDB unavailable"})
 
+    project = normalize_project(session_info.get("project")) or None
     db.agent_status.update_one(
-        {"instance": instance},
+        {"project": project, "instance": instance},
         {
             "$set": {
+                "project": project,
                 "instance": instance,
                 "session_id": session_id,
                 "status": status,
@@ -1789,14 +1849,21 @@ async def memory_heartbeat(
 async def memory_get_agent_status(
     session_id: str,
     instance: str = None,
+    project: str = None,
     ctx: Context = None
 ) -> str:
     """
     Get status of Claude agents.
 
+    Rows are keyed by (project, instance): same-named agents in different
+    projects get separate rows. `project` is null on a row a box reporter
+    couldn't place (interface:context-self-report-v0 v0.3.0).
+
     Args:
         session_id: Your session ID
-        instance: Specific instance to check (omit for all agents)
+        instance: Specific instance to check (omit for all agents). Without
+            `project` this can return one row per project.
+        project: Only rows for this project (omit for all)
     """
     error = require_session(session_id)
     if error:
@@ -1807,21 +1874,29 @@ async def memory_get_agent_status(
         return json.dumps({"error": "MongoDB unavailable"})
 
     query = {"instance": instance} if instance else {}
+    if project:
+        query["project"] = normalize_project(project)
     cursor = db.agent_status.find(query)
 
-    # agent_status rows carry no project (keyed by instance), so a scoped key
-    # resolves its visible instances through the directory (tenant isolation R5).
+    # A scoped key sees rows of its projects (tenant isolation R5). An
+    # unresolved row (project null) has no project to check, so it resolves
+    # visibility through the directory, as all rows did before v0.3.0.
     _scoped = scoped_projects(active_sessions.get(session_id))
-    _visible = None
+    _visible = _scoped_norm = None
     if _scoped is not None:
+        _scoped_norm = {normalize_project(p) for p in _scoped}
         _visible = set(db.agent_directory.distinct(
-            "instance", {"project": {"$in": [normalize_project(p) for p in _scoped]}}))
+            "instance", {"project": {"$in": list(_scoped_norm)}}))
 
     agents = []
     now = utc_now()
     for doc in cursor:
-        if _visible is not None and doc.get("instance") not in _visible:
-            continue
+        if _scoped_norm is not None:
+            if doc.get("project"):
+                if doc["project"] not in _scoped_norm:
+                    continue
+            elif doc.get("instance") not in _visible:
+                continue
         last_hb = parse_timestamp(doc.get("last_heartbeat"))
         stale = False
         if last_hb:
@@ -1840,6 +1915,7 @@ async def memory_get_agent_status(
 
         agents.append({
             "instance": doc["instance"],
+            "project": doc.get("project"),
             "status": doc.get("status", "unknown"),
             "current_task": doc.get("current_task"),
             "tmux_target": doc.get("tmux_target"),
@@ -1884,6 +1960,9 @@ async def memory_report_context(
         session_id: Your session ID
         reports: list of per-agent dicts:
             {instance, context_tokens, context_window,
+             project (optional; else the caller's project for its own agent,
+                 else the project of the only live session with that name,
+                 else unresolved: interface:context-self-report-v0 v0.3.0),
              context_pct (optional; derived tokens*100//window if absent),
              written_at (optional ISO capture time -> context_reported_at; default now.
                  The statusline stamps it once per turn, so a newer one also resets the
@@ -1913,6 +1992,7 @@ async def memory_report_context(
     # one-reporter-per-box model, where a reporter session speaks for others.
     from shared_memory import auth as _auth
     from shared_memory.context_stamp import record_history as record_context_history
+    from shared_memory.context_stamp import resolve_report_project
     from shared_memory.idle_park import note_turn
     _caller = active_sessions.get(session_id) or {}
     _self_only = (_auth.REQUIRE_KEY
@@ -1930,6 +2010,11 @@ async def memory_report_context(
         if _self_only and instance != _caller.get("claude_instance"):
             skipped.append(f"{str(instance)[:40]} (self-report only)")
             continue
+        project = resolve_report_project(r, _caller, active_sessions)
+        if (_self_only and r.get("project")
+                and project != normalize_project(_caller.get("project"))):
+            skipped.append(f"{str(instance)[:40]} (self-report only)")
+            continue
         tokens = r.get("context_tokens")
         window = r.get("context_window")
         if not instance or not isinstance(tokens, int) or tokens <= 0:
@@ -1939,8 +2024,9 @@ async def memory_report_context(
         if pct is None and isinstance(window, int) and window > 0:
             pct = tokens * 100 // window
         db.agent_status.update_one(
-            {"instance": instance},
+            {"project": project, "instance": instance},
             {"$set": {
+                "project": project,
                 "instance": instance,
                 "context_tokens": tokens,
                 "context_window": window,
@@ -1949,8 +2035,8 @@ async def memory_report_context(
             }},
             upsert=True,
         )
-        record_context_history(db, instance, tokens, window, now)
-        note_turn(instance, r.get("written_at"))
+        record_context_history(db, instance, tokens, window, now, project)
+        note_turn(instance, r.get("written_at"), project=project)
         written += 1
 
     from shared_memory.idle_park import apply_reset_results, pending_resets_for
@@ -2378,6 +2464,11 @@ def _build_announce_packet(msg_doc, promoted: bool = False):
         "require_human": bool(msg_doc.get("require_human", False)),
         "is_system_notice": is_system_notice,
         "created_at": created_at.isoformat() if hasattr(created_at, "isoformat") else created_at,
+        # Additive (interface:apron-message-envelope-v0, ratified 2026-12-04):
+        # True only when the SENDER's session held a user-tier key (set
+        # server-side at send; not a send parameter, so agents can't forge it).
+        # An agent relaying Tom's words is NOT sent_by_human.
+        "sent_by_human": bool(msg_doc.get("sent_by_human", False)),
     }
     if mode == "inject":
         packet["body"] = msg_doc.get("message")
@@ -2607,6 +2698,11 @@ async def _on_subscribe(uri: AnyUrl) -> None:
     except LookupError:
         log.warning("inbox: subscribe outside request context for %s", uri_str)
         return
+    # Key the bucket by the CANONICAL uri. Senders (_live_subscribers_count,
+    # _notify_inbox) look up inbox_uri(), whose project is normalized; a client
+    # that subscribed with a raw "My-Project" spelling used to land in a bucket
+    # nobody reads -> live_subscribers=0 forever (juntoTom, msg_20e062aa714c).
+    uri_str = inbox_uri(project, agent)
     inbox_subscriptions.setdefault(uri_str, set()).add(session)
     caller = _resolve_caller_identity()
     log_audit(
@@ -2632,6 +2728,10 @@ async def _on_unsubscribe(uri: AnyUrl) -> None:
         session = mcp._mcp_server.request_context.session
     except LookupError:
         return
+    project, agent = _parse_inbox_uri(uri_str)
+    if project and agent:
+        # Same canonical key _on_subscribe stored under.
+        uri_str = inbox_uri(project, agent)
     bucket = inbox_subscriptions.get(uri_str)
     if bucket is None:
         return
@@ -2639,7 +2739,6 @@ async def _on_unsubscribe(uri: AnyUrl) -> None:
     remaining = len(bucket)
     if not bucket:
         inbox_subscriptions.pop(uri_str, None)
-    project, agent = _parse_inbox_uri(uri_str)
     caller = _resolve_caller_identity()
     log_audit(
         "inbox.unsubscribe",

@@ -2,9 +2,9 @@
 
 
 def test_all_tools_register():
-    """All 65 tools are registered with the MCP server.
+    """All 67 tools are registered with the MCP server.
 
-    (51 + 6 skill-registry tools + memory_ack_directive + memory_report_context + 4 delegated-inference tools + memory_verify + memory_notify;
+    (51 + 6 skill-registry tools + memory_ack_directive + memory_report_context + 4 delegated-inference tools + memory_verify + memory_notify + memory_update_tags + memory_task_events;
     the 6 autopilot tools were deleted in design:autopilot-removal-v0 Phase 2.)
     """
     from shared_memory.app import create_app
@@ -12,7 +12,7 @@ def test_all_tools_register():
     mcp = create_app()
     tools = mcp._tool_manager._tools
 
-    assert len(tools) == 65, f"Expected 65 tools, got {len(tools)}: {sorted(tools.keys())}"
+    assert len(tools) == 67, f"Expected 67 tools, got {len(tools)}: {sorted(tools.keys())}"
 
 
 def test_expected_tools_present():
@@ -29,6 +29,8 @@ def test_expected_tools_present():
         "memory_send_message", "memory_get_messages",
         # Stage 2 / CLAIMING (design:unified-messaging-v0)
         "memory_claim_message",
+        # Task boundary (interface:junto-task-boundary-v0)
+        "memory_task_events",
         "memory_add_backlog_item", "memory_list_backlog",
         "memory_register_function", "memory_find_function",
         "memory_project", "memory_checklist", "memory_db",

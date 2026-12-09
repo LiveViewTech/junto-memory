@@ -114,13 +114,15 @@ def test_headers_only_floor_filtering_and_shape(stub):
     assert "took_ms" in payload and "embed_ms" in payload
 
 
-def test_claim_facet_preferred_for_one_line(stub, monkeypatch):
+def test_one_line_ignores_the_claim_facet(stub, monkeypatch):
+    """design:facets-ablation-v0 (Tom 2026-12-03): the header is the content
+    head; a stored claim no longer replaces it."""
     import shared_memory.facets as facets
     monkeypatch.setattr(
         facets, "get_facets_for_ids",
         lambda db, ids: {"learning_aaaaaaaaaaaaaaaa": {"claim": "The claim."}})
     _, payload = _run(m._recall_payload({"project": "junto", "query": "x"}, None))
-    assert payload["snippets"][0]["one_line"] == "The claim."
+    assert payload["snippets"][0]["one_line"] != "The claim."
 
 
 def test_explicit_threshold_overrides_config(stub):
@@ -300,6 +302,17 @@ def test_recall_event_logged_on_hits_only(stub, monkeypatch):
     stub["proj"].rows = []
     _run(m._recall_payload({"project": "junto", "query": "x"}, None))
     assert not logged  # count=0 -> no event row
+
+
+def test_log_false_skips_recall_event(stub, monkeypatch):
+    """interface:recall-v0 1.7.0: replay/eval traffic opts out of recall_events
+    so pull-through stats stay real; the response is unchanged."""
+    import shared_memory.recall_metrics as rm
+    logged = []
+    monkeypatch.setattr(rm, "log_recall_event", lambda *a, **kw: logged.append(a))
+    _, payload = _run(m._recall_payload({"project": "junto", "query": "x", "agent": "coord",
+                                         "log": False}, None))
+    assert payload["count"] >= 1 and not logged
 
 
 def test_age_days_on_snippets(stub):

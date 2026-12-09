@@ -231,12 +231,14 @@ def note_session_start(project: str, agent: str, task) -> None:
     _parked.discard((project, agent))
 
 
-def note_turn(agent: str, written_at, now: Optional[float] = None, now_wall=None) -> bool:
+def note_turn(agent: str, written_at, now: Optional[float] = None, now_wall=None,
+              project: Optional[str] = None) -> bool:
     """Reset `agent`'s idle timer from a statusline render time (memory_report_context).
 
-    Only existing timers move: agent_status carries no project, so a render can't
-    arm a new one, and it resets every project's timer for that name (a name clash
-    only means fewer nudges). Renders inside the nudge's re-arm grace are the
+    Only existing timers move: a render can't arm a new one. With `project`
+    (the report's resolved project) only that project's timer moves; without
+    it every project's timer for that name moves (a name clash only means
+    fewer nudges). Renders inside the nudge's re-arm grace are the
     agent answering the nudge and don't count. Returns True if a timer moved.
     """
     from datetime import datetime, timezone
@@ -252,9 +254,14 @@ def note_turn(agent: str, written_at, now: Optional[float] = None, now_wall=None
     now = time.monotonic() if now is None else now
     now_wall = datetime.now(timezone.utc) if now_wall is None else now_wall
     at = now - max(0.0, (now_wall - at_wall).total_seconds())  # future stamps (clock skew) = now
+    from shared_memory.helpers import normalize_project
+
+    want = normalize_project(project) if project else None
     moved = False
     for (_project, name), timer in _timers.items():
         if name != agent or at <= timer["last_real"]:
+            continue
+        if want and normalize_project(_project) != want:
             continue
         nudged_at = timer.get("nudged_at")
         if nudged_at is not None:
@@ -307,20 +314,41 @@ def _threshold_from_config(db, project: str, agent: str) -> int:
         return 0
     min_context = int(cfg.get("idle_park_min_context") or 0)
     if min_context:
-        tokens = _reported_context_tokens(db, agent)
+        tokens = _reported_context_tokens(db, agent, project=project)
         if tokens is not None and tokens < min_context:
             return 0
     return int(minutes)
 
 
-def _reported_context_tokens(db, agent: str) -> Optional[int]:
-    """Last context size from the gauge (agent_status is keyed by instance only)."""
+# The box reporter refreshes the gauge every ~60s. A reading older than this
+# belongs to a session that is gone (e.g. an agent moved to Apron, which has no
+# reporter): sageMachine was nudged with a 20h-old "~243K" while at ~65K
+# (coordinator@apron msg_d4da3f8c683b). Stale counts as unknown.
+CONTEXT_GAUGE_MAX_AGE = timedelta(minutes=30)
+
+
+def _reported_context_tokens(db, agent: str, now: Optional[datetime] = None,
+                             project: Optional[str] = None) -> Optional[int]:
+    """Last context size from the gauge: the (project, agent) row, else the
+    unresolved row (context_stamp.gauge_row).
+
+    None when there is no reading, or when it is older than CONTEXT_GAUGE_MAX_AGE
+    (or carries no context_reported_at), so callers treat it as unknown.
+    """
+    from shared_memory.context_stamp import gauge_row
+    from shared_memory.helpers import parse_timestamp, utc_now
+
     try:
-        doc = db.agent_status.find_one({"instance": agent}, {"context_tokens": 1})
+        doc = gauge_row(db, project, agent, {"context_tokens": 1, "context_reported_at": 1})
     except Exception:
         return None
     tokens = (doc or {}).get("context_tokens")
-    return tokens if isinstance(tokens, int) and tokens > 0 else None
+    if not (isinstance(tokens, int) and tokens > 0):
+        return None
+    reported = parse_timestamp((doc or {}).get("context_reported_at"))
+    if reported is None or (now or utc_now()) - reported > CONTEXT_GAUGE_MAX_AGE:
+        return None
+    return tokens
 
 
 def _csv(value) -> set:
@@ -529,7 +557,7 @@ def nudge_text(db, project: str, minutes: int, agent: Optional[str] = None,
     tz = agent_timezone(db, project, agent)
     clock = "\n\n" + _clock_line(tz, now)
     if _is_night(now, tz) and _on_autoreset(db, project, agent):
-        tokens = _reported_context_tokens(db, agent)
+        tokens = _reported_context_tokens(db, agent, project=project)
         context = f" (your context: ~{tokens // 1000}K tokens)" if tokens else ""
         return subject, NUDGE_AUTORESET_BODY.format(minutes=minutes, context=context) + clock
     rule = _project_idle_policy(db, project)
@@ -561,11 +589,28 @@ def _has_pending_self_wake(db, project: str, agent: str, now_wall=None) -> bool:
 
 
 async def _send_nudge(db, project: str, agent: str, minutes: int) -> Optional[str]:
+    from shared_memory.config import MESSAGE_INFO_TTL_HOURS
     from shared_memory.helpers import utc_now
     from shared_memory.tools.messaging import _build_announce_packet, _notify_inbox_for_send
 
     message_id = f"msg_{uuid.uuid4().hex[:12]}"
     subject, body = nudge_text(db, project, minutes, agent)
+    now = utc_now()
+    # One live nudge per recipient. An agent whose terminal is closed never
+    # reads them, so they piled up (96 for one agent on spg over 11 days,
+    # juntoTom msg_d70227a93049) and the plugin replayed them all in a burst on
+    # the next launch, burying real messages. The newest nudge supersedes any
+    # unread older one, and every nudge carries the info TTL: sends through
+    # memory_send_message get expire_at, this direct insert didn't, so only the
+    # boot-time 7-day backfill ever expired them.
+    try:
+        db.messages.update_many(
+            {"to_instance": agent, "to_project": project, "status": "pending",
+             "system_notice_kind": "idle_park_nudge"},
+            {"$set": {"status": "completed", "completed_at": now, "superseded_by": message_id}},
+        )
+    except Exception as e:
+        log.warning("idle-park: could not supersede old nudges for %s/%s: %s", agent, project, e)
     doc = {
         "_id": message_id,
         "to_instance": agent,
@@ -591,7 +636,8 @@ async def _send_nudge(db, project: str, agent: str, minutes: int) -> Optional[st
         "recency_bypass": False,
         "is_system_notice": True,
         "system_notice_kind": "idle_park_nudge",
-        "created_at": utc_now(),
+        "created_at": now,
+        "expire_at": now + timedelta(hours=MESSAGE_INFO_TTL_HOURS),
         "delivered_at": None,
         "received_at": None,
         "completed_at": None,

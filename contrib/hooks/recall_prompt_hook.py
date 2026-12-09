@@ -23,6 +23,17 @@ Env knobs:
   JUNTO_RECALL_LOG     default ~/junto-logs/recall-pullthrough.jsonl
   JUNTO_RECALL_LOG_SAMPLE  default 0.2 (0 disables window-text logging)
   JUNTO_RECALL_DISABLE set to any value to no-op the hook
+  JUNTO_RECALL_QUERY   "window" (default) | "cue": cue sends ONLY the fresh
+                       prompt and skips routine turns (header-only channel
+                       notices, system notices). Graded replay 2026-12-04
+                       (research:apron-recall-replay Step 3, leak-free re-check
+                       by memory@junto): turns with >=1 RELATED header (grade>=1;
+                       the local grader's grade 2 was ~3x inflated per a blind
+                       Claude spot-check) were window@0.6 19% vs cue@0.4 43%,
+                       related-header share 19% vs 42%, similar header count.
+  JUNTO_RECALL_THRESHOLD  optional float floor sent as `threshold`
+                       (default: the server's per-project recall_floor). The
+                       cue query wants ~0.4; window scores saturate near 0.55.
 """
 
 import json
@@ -72,6 +83,18 @@ def build_window(hook_input):
     return (tail + "\n\n" + prompt).strip()
 
 
+def build_cue(hook_input):
+    """Just the fresh prompt. Empty for routine turns: a header-only channel
+    notice (a subject line, no body) or a system notice mostly pulls old
+    handoffs graded merely "related" in the replay."""
+    prompt = (hook_input.get("prompt") or "")[:PROMPT_CAP]
+    head = prompt.lstrip()[:400]
+    if head.startswith("<channel") and ('mode="header"' in head
+                                        or 'is_system_notice="true"' in head):
+        return ""
+    return prompt.strip()
+
+
 def main():
     if os.environ.get("JUNTO_RECALL_DISABLE"):
         return
@@ -80,7 +103,11 @@ def main():
     except ValueError:
         return
 
-    window = build_window(hook_input)
+    mode = os.environ.get("JUNTO_RECALL_QUERY", "window")
+    if mode == "cue":
+        window = build_cue(hook_input)
+    else:
+        window = build_window(hook_input)
     if len(window) < 40:  # trivial prompts ("go", "yes") — not worth a query
         return
 
@@ -92,6 +119,9 @@ def main():
     agent = os.environ.get("JUNTO_AGENT")
     if agent:
         body["agent"] = agent
+    threshold = os.environ.get("JUNTO_RECALL_THRESHOLD")
+    if threshold:
+        body["threshold"] = float(threshold)
 
     url = os.environ.get("JUNTO_RECALL_URL", "http://localhost:8080/recall")
     timeout = float(os.environ.get("JUNTO_RECALL_TIMEOUT", "4"))
@@ -130,6 +160,8 @@ def main():
             "ids": [s["id"] for s in snippets],
             "scores": [s["score"] for s in snippets],
             "took_ms": resp.get("took_ms"),
+            "query_mode": mode,
+            "floor": resp.get("floor"),
         }
         if random.random() < float(os.environ.get("JUNTO_RECALL_LOG_SAMPLE", "0.2")):
             entry["window"] = window

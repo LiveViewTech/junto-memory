@@ -96,27 +96,33 @@ class TestWindowGeometry:
 
 
 class TestRecallOneLine:
-    def test_unflagged_one_line_is_unchanged(self):
-        assert _recall_one_line("A short claim.", "body") == "A short claim."
+    def test_unflagged_one_line_is_the_content_head(self):
+        assert _recall_one_line("A short body.") == "A short body."
+
+    def test_leading_title_line_is_skipped(self):
+        """design:facets-ablation-v0: the header is the content AFTER the
+        repeated '# title' line, not the claim facet."""
+        assert _recall_one_line("# My title\nThe fix was X.", None, "My title") == "The fix was X."
+        assert _recall_one_line("# Other\nbody", None, "My title") == "# Other body"
 
     def test_flag_rides_inside_one_line(self):
         """sub's T1 rater sees "[{type}] {title} — {one_line}" as its ONLY
         view of a candidate, so a sibling key alone would need consumer code
         changes to have any effect."""
-        out = _recall_one_line("The redirect is implemented.", "body", "deployment")
+        out = _recall_one_line("The redirect is implemented.", "deployment")
         assert out.startswith("⚠" + SHAPE_LABELS["deployment"])
         assert "open body" in out
         assert "The redirect is implemented." in out
 
     def test_prefix_eats_the_budget_rather_than_extending_it(self):
-        """The header-size contract wins over claim completeness."""
-        out = _recall_one_line("z" * 400, "body", "proposal")
+        """The header-size contract wins over header completeness."""
+        out = _recall_one_line("z" * 400, "proposal")
         assert len(out) <= 120
         assert out.startswith("⚠")
         assert out.endswith("...")
 
-    def test_unflagged_long_claim_still_capped(self):
-        out = _recall_one_line("z" * 400, "body")
+    def test_unflagged_long_head_still_capped(self):
+        out = _recall_one_line("z" * 400)
         assert len(out) <= 120
 
 

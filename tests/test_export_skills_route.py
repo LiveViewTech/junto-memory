@@ -143,3 +143,20 @@ def test_auth_valid_tenant_is_200(authed):
 def test_auth_wildcard_key_all_projects_is_200(authed):
     status, payload = _run(m._export_skills_payload({"project": "junto"}, "wild"))
     assert status == 200  # empty projects list = all-access
+
+
+def test_roles_and_tech_passed_through(stub):
+    _, p = _run(m._export_skills_payload(
+        {"project": "junto", "role": "memory", "roles": ["qa"], "tech": ["go"]}, None))
+    assert p["_kw"]["roles"] == ["qa"] and p["_kw"]["tech"] == ["go"]
+    _, p2 = _run(m._export_skills_payload({"project": "junto"}, None))
+    assert p2["_kw"]["roles"] is None and p2["_kw"]["tech"] is None
+
+
+def test_roles_must_be_string_list(stub):
+    status, payload = _run(m._export_skills_payload(
+        {"project": "junto", "roles": "qa"}, None))
+    assert status == 400 and "roles" in payload["error"]
+    status, payload = _run(m._export_skills_payload(
+        {"project": "junto", "tech": [1]}, None))
+    assert status == 400 and "tech" in payload["error"]

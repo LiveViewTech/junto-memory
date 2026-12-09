@@ -30,4 +30,5 @@ from shared_memory.tools import (  # noqa: F401
     standup,
     storage,
     sync,
+    task_events_api,
 )

@@ -70,7 +70,7 @@ async def broadcast_restart_warning(
     Returns {recipients_count, recipient_pairs, message_ids}.
     """
     # Local imports to avoid load-time cycles.
-    from shared_memory.tools.messaging import _notify_inbox_for_send
+    from shared_memory.tools.messaging import _build_announce_packet, _notify_inbox_for_send
 
     db = get_mongo()
     if db is None:
@@ -152,7 +152,11 @@ async def broadcast_restart_warning(
             log.warning("restart: notice insert failed for %s/%s: %s", agent, project, e)
             continue
         try:
-            await _notify_inbox_for_send(project, agent)
+            # WITH the announce packet: post-cutover inbox clients (junto-inbox,
+            # the Apron host) act on the content-push and ignore the bare
+            # resources/updated, so without it the warning only surfaced on the
+            # next pull, after the restart (coordinator@apron msg_cd94ed48c204).
+            await _notify_inbox_for_send(project, agent, _build_announce_packet(doc))
         except Exception as e:
             log.warning("restart: notify failed for %s/%s: %s", agent, project, e)
 

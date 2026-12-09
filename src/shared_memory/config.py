@@ -32,6 +32,11 @@ MONGO_PASSWORD = os.getenv("MONGO_PASSWORD", "")
 # deployment MUST override (e.g. `lan-spg-office`).
 ORIGIN_SERVER_ID = os.getenv("ORIGIN_SERVER_ID", "central")
 
+# Name of the human who owns this server (e.g. set per box). Optional. Served
+# inside the invariant guidelines after "the human who owns this Junto server"
+# so a fleet's agents know who that is, while the shipped rule text stays generic.
+SERVER_OWNER_NAME = os.getenv("JUNTO_OWNER_NAME", "").strip()
+
 # Database registry - external databases available for querying
 # Built dynamically from environment variables with prefix DB_<NAME>_*
 # Example: DB_MYDB_TYPE=mssql, DB_MYDB_HOST=server.com, DB_MYDB_PORT=1433, etc.
@@ -130,6 +135,12 @@ DOC_STATUSES = ["active", "deprecated", "superseded", "archived", "conflicted", 
 # Content size limit (50KB)
 MAX_CONTENT_SIZE = 50 * 1024
 
+# State-spec size advisory (interface:state-spec-write-guard-v0 §size). A
+# state:* write longer than this (chars) gets a `size_warning` in the
+# response. Advisory only. State specs are loaded at every resume, so they are
+# the always-loaded layer; see the 2026-12-07 note in the guard spec.
+STATE_SPEC_WARN_CHARS = int(os.getenv("JUNTO_STATE_SPEC_WARN_CHARS", "20000"))
+
 # Default expiry days by memory type (None = never expires)
 # Doubled from original values to accommodate part-time usage
 DEFAULT_EXPIRY_DAYS = {
@@ -155,7 +166,12 @@ DEFAULT_EXPIRY_DAYS = {
 WORK_STATUSES = ["in_progress", "blocked", "completed", "abandoned"]
 
 # Backlog item statuses
-BACKLOG_STATUSES = ["open", "in_progress", "deferred", "done", "wont_do", "retest", "blocked", "duplicate", "needs_info"]
+BACKLOG_STATUSES = ["open", "in_progress", "deferred", "done", "wont_do", "retest", "blocked", "duplicate", "needs_info", "idea"]
+
+# Brainstorm items (interface:backlog-ideas-comments-v0 §1): not work to pick up,
+# so memory_list_backlog leaves them out unless asked.
+BACKLOG_IDEA_STATUS = "idea"
+BACKLOG_ADD_STATUSES = ["open", "idea"]
 
 # Backlog priorities
 BACKLOG_PRIORITIES = ["critical", "high", "medium", "low"]

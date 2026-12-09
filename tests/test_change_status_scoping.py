@@ -8,6 +8,8 @@ Pins the fix for the read-scoping defect family (learning_c5ea0608b8fe4c46):
      (the bare error is what turned a malformed call into a fleet-wide
      "tool is broken" escalation).
   3. explicit project= behavior unchanged.
+  4. role/tech-scoped records (shared_scoped) are reachable with project
+     omitted (design:agent-roles-v0; found on the 12-03 deploy smoke).
 """
 
 import json
@@ -40,7 +42,9 @@ class _FakeCollection:
 @pytest.fixture
 def scoped(monkeypatch):
     proj_col = _FakeCollection({"learning_abc": {"status": "active"}})
-    shared_cols = {"patterns": _FakeCollection(), "context": _FakeCollection()}
+    shared_cols = {"patterns": _FakeCollection(), "context": _FakeCollection(),
+                   "scoped": _FakeCollection({"learning_role": {"status": "active",
+                                                                "scope_key": "role:qa"}})}
 
     async def fake_get_chroma():
         return object()
@@ -84,3 +88,9 @@ async def test_explicit_project_unchanged(scoped):
     out = json.loads(await lifecycle_mod.memory_change_status(
         "sess1", "learning_abc", "deprecated", project="nimbus"))
     assert out["status"] == "updated"
+
+
+async def test_role_scoped_doc_reachable_with_project_omitted(scoped, monkeypatch):
+    out = json.loads(await lifecycle_mod.memory_change_status(
+        "sess1", "learning_role", "archived"))
+    assert out["status"] == "updated" and out["new_status"] == "archived"

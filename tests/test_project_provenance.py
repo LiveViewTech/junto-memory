@@ -116,6 +116,8 @@ def test_record_learning_writes_the_key():
 
     src = inspect.getsource(storage.memory_record_learning)
     body = src.split('"type": "learning"', 1)[1]
-    assert '"project": project or ""' in body, (
+    # Role/tech-scoped records (design:agent-roles-v0) file project "" and
+    # carry origin_project instead; every other learning keeps the key.
+    assert '"project": "" if _scoped else (project or "")' in body, (
         "memory_record_learning must write the project key into metadata"
     )

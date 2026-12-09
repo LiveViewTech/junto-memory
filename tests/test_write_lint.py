@@ -307,6 +307,29 @@ class TestFindUnresolvedRefs:
         out = await find_unresolved_refs("msg_aaaaaaaaaaaa", _Boom(), None, "junto")
         assert out == []
 
+    async def test_scoped_learning_is_resolved(self):
+        """A role/tech-scoped learning lives in shared_scoped, not proj_<p>."""
+
+        class _Coll:
+            def __init__(self, ids):
+                self._ids = set(ids)
+
+            async def get(self, ids, include=None):
+                return {"ids": [i for i in ids if i in self._ids]}
+
+        class _Chroma:
+            def __init__(self):
+                self.cols = {"shared_scoped": _Coll(["learning_aaaaaaaaaaaaaaaa"])}
+
+            async def get_or_create_collection(self, name, **_):
+                return self.cols.get(name, _Coll([]))
+
+        out = await find_unresolved_refs(
+            "see learning_aaaaaaaaaaaaaaaa and learning_bbbbbbbbbbbbbbbb",
+            None, _Chroma(), "junto",
+        )
+        assert out == ["learning_bbbbbbbbbbbbbbbb"]
+
 
 class TestRoutingRecovery:
     """The swallowed-`project` chain (legacy-team, 2026-08-09).
