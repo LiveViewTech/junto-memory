@@ -6,6 +6,96 @@ version via `memory_health` (`server_version`).
 
 ## [Unreleased]
 
+## [1.47.0] - 2026-12-09
+
+Everything merged from PR #20 to PR #54. **Upgrading from 1.43.x–1.46.x:** new indexes and collections are created automatically at boot or first use (`task_events` with a 7-day TTL on first event, `op_log` pointer indexes, the `agent_status`/`context_history` unique index moving to (project, instance), the role registry seed), with no manual step. The global guideline set changes once (invariant layer + "record what worked"), so agents see a new `guidelines.hash` one time.
+
+### Added
+- **State-spec pointer check** (interface:state-pointer-check-v0; idea from [orbit-spec](https://github.com/las-sal/orbit-spec): position is computed, never stated). When an agent reads its OWN `agent_state` spec, `memory_get_spec` adds `pointer_check`. It lists the ids cited in live sections (Current Task, Next Steps, Blockers, Open…/Waiting/Pending; learnings under Key Context) whose target moved after the spec was written: backlog closed or updated, reminder delivered or cancelled, a reply on the owner's own message, learning superseded, or no record. The check is advisory and never fails the read. Cross-project pointers are resolved through op_log, but only for projects the caller's key can see. Replay over 43 live state specs (219 pointers) found 4 changes, all real, at a mean of 18 ms per spec.
+- op_log indexes `(op_type, ref.doc_id)` and `payload.in_response_to` (sparse), created at boot.
+- **Knowledge versioning** (interface:knowledge-versioning-v0, for the nimbus rebuild). Tags `sys:old` / `sys:rebuild` / `sys:both` and `valid-until:<event>` are the source of truth.
+  - `memory_query` and `memory_find_function` rows gain derived `applies_to` and `valid_until`. The keys are absent on untagged rows.
+  - New tool `memory_update_tags(doc_id, add, remove)` for retro-tagging existing docs.
+  - `memory_register_function(tags=...)`: omitting it on re-registration keeps the existing tags, and a list replaces them.
+  - `memory_find_function(include_inactive=True)` returns archived/superseded refs flagged with `status` + `warning`. Rows now always carry `status`.
+  - Retiring a version is the existing `memory_archive_by_tag(tag="sys:old")`.
+- **Apron support.**
+  - `memory_start_session(resume=true)` returns a minimal reply for per-task sessions (interface:start-session-resume-v0; #27, #29).
+  - `rebind_session_id` reconnects to the same session instead of starting a new one (#42).
+  - Task-boundary events: the `task_events` collection, the `notifications/junto/task` push for `task_signals=true` sessions, and `memory_task_events` catch-up (interface:junto-task-boundary-v0; #31).
+  - The announce push carries `sent_by_human` (#36).
+  - CLAUDE.md gains the envelope trust rules (#38).
+- **Agent roles** (design:agent-roles-v0). A fixed role registry with role/tech scoping and an admin Roles tab (#24). The guideline write-time conflict check, `memory_guidelines` action `check` (#40). Skills export passes roles/tech (#41). Contrib templates resolve identity from the launcher env first (#43). `scripts/scoped_review.py` for the librarian (#44). pointer_check and unresolved_refs resolve role/tech-scoped learnings (#45).
+- **Global-invariant guideline layer:** 3 code-shipped invariant rules that no project or role rule overrides (#39). The global guideline set also gains "record what worked" (#48).
+- Recall hook: cue query mode + threshold override; the default is unchanged (#34, #35). The recall header is the content head (#25).
+- `memory_define_spec`: an advisory `size_warning` on `state:*` specs over 20K chars (#47).
+- **Project working mode** (interface:junto-project-working-mode-v0, project apron). `memory_project(action="set_mode", name, working_mode="team"|"coordinator")`, admin-gated like `set_stack`; unknown values are refused. `get` and every `list` row gain `working_mode` ("team" when unset) and `lead`: the agent a send to `coordinator` reaches (a live agent named `coordinator`, else the live alias holder; retired rows never count), or null. The lead is worked out at read time in one query for the whole list and is not stored. A label only in v0: routing, delivery and push don't change. Readers treat coordinator mode with no lead as team.
+
+### Fixed
+- Send dedupe keys on `in_response_to` (#23).
+- Restart warnings push live (#26).
+- `lane_counts.pending_fyi_oldest_age_hours` was always null (#28).
+- Idle nudge: a stale context gauge counts as unknown (#30).
+- Reminders set `expire_at` on materialization and use the live-send destructive regex (#32, #33).
+- Seed: fleet_local global guidelines are not reported as orphans (#37).
+- `memory_store`: `action_required` follows envelope-leak recovery, not redaction (#46).
+- **Inbox subscribe keyed by the raw URI.** `_on_subscribe` authorized on the normalized project but stored the subscriber under the raw `inbox://` string; senders look up the normalized key. A client whose project had a hyphen or uppercase subscribed without error and then never got a push (`live_subscribers=0`). Both subscribe and unsubscribe now use `inbox_uri(project, agent)`. Agent names stay case-sensitive. Reported by juntoTom.
+- **Delegated inference: the §6.4 leak-check backstop was promised but missing.** `complete_run` now runs the secret detector over every restricted-scope output. A hit drops the output (never stored or routed), marks the item `leak_check: blocked (<kinds>)`, and sends a LEAK CHECK task notice to `human:<JUNTO_OWNER_NAME>` and the task owner. Delegation notices (`send_notices`) now get the same secret redaction as `memory_send_message`; they used to skip it.
+- **Scheduled reminders and delegation notices wrote no op_log row.** Only `memory_send_message` emitted `message.sent`. A reminder or delegation result cited by id looked like a bad id once its message aged out, and neither would replicate to a peer. Both paths now emit `message.sent` (best-effort, after the insert). Server-local system notices (restart warning, idle nudge, lapse digest, push alerts, auto-register, escheat) still don't, on purpose: they describe this server and must not replicate.
+- **`memory_query(memory_types=[...])` returned nothing.** The where clause had two top-level keys (`status` + `type`), which Chroma rejects, so every collection scan failed into `scan_errors`. The keys are now wrapped in `$and`.
+- `memory_end_session` accepts `files_modified` as a string (one path per line), not just a list. A string used to fail validation, so the park never reached the server and an auto-reset agent stayed stranded (madrox, 11-15).
+- `memory_find_function` sorted by the relevance STRING, so "9%" outranked "85%".
+- `memory_archive_by_tag` / `memory_restore_by_tag` silently skipped a collection that threw. They now return `status: partial` with `errors`, and they stamp `source_status` on the facets/claims rows, as `memory_change_status` already did.
+- **Delegation daily digest printed the cursor range in arbitrary order.** `digest_due` read the day's `di_runs` with no sort, then printed the first and last `cursor_out` as before → after, so a digest could show a reversed range (e.g. 10811 → 10678). Runs are now sorted by `queued_at`. Found by the librarian's transcript check.
+- Context gauge keyed by (project, instance), not instance alone (interface:context-self-report-v0 v0.3.0). Same-named agents in different projects (e.g. coordinator@nimbus / @apron) shared one `agent_status` row, so idle-park's min-context gate and the learning context stamps could read another project's context. `memory_report_context` items take an optional `project` (else the caller's own, else the only live session's project, else unresolved). `memory_get_agent_status` rows gain `project` and an optional `project` filter. The box reporter sends `JUNTO_PROJECT` when set. Boot migrates the unique indexes on `agent_status` and `context_history`.
+
+## [1.46.1] - 2026-11-10
+
+### Fixed
+- **Facets and the claim cache are redacted at write.** A model-written `facets.claim` could quote a secret the doc body no longer showed (infra-team report). `learning_facets` claims and triggers and `learning_claims` now go through the redactor like every free-text writer.
+- **Idle nudges no longer pile up.** Each new idle nudge supersedes the recipient's unread older ones, and nudges now expire after 48h like other info messages. Before, an agent with a closed terminal collected one per idle cycle (96 for one work-box agent) and got them all replayed at once on its next launch.
+- **New redactor shape `quoted_secret`:** prose that quotes the value, such as `password "…"` or `secret is "…"`, with no `=` or `:`.
+
+## [1.46.0] - 2026-11-10
+
+### Changed
+- **Unreviewed transcript-extractor rows rank lower** (Tom's 11-10 keep ruling). In `memory_query` they sort last within their relevance band; in `/recall` they take a 0.05 sort penalty. The reported score is unchanged, and a verified extractor row ranks normally.
+- **`memory_define_spec` without `project` no longer forks a project spec.** If your own project already has an active spec with that name and there is no shared one, the call returns `error: spec_exists_in_project` naming the project. Pass `project=` to update it, or `force=True` to create a separate shared spec.
+- **Transcript extractor** (`contrib/transcript-extract`): de-identifies by default (emails, IPs, phone numbers, uuids, long numeric ids; the prompt asks for roles instead of names); drops point-in-time records and status sentences; treats `memory_register_function` as already saved; checks the top 3 results for duplicates.
+
+### Fixed
+- **Redactor false positives.** Prose such as "Next pass:", "3 cases pass:" and "Bypass:" is no longer redacted unless a credential word or `user@host` comes just before it. `DB_PASS` and `db_pass` still redact. A time like "@16:02:" is no longer read as a `host:port` connection handle.
+
+## [1.45.0] - 2026-11-05
+
+### Added
+- **Human web login** (Tom). `/admin`, `/backlog` and `/dashboard` now have a shared account widget (`/ui/account.js`). You log in with a username and password and stay logged in on that browser for 30 days, with no API key to paste. Accounts are created on the host only, never over the web: `docker exec -it mcp-rag-arch python -m shared_memory.ui_user add <name>`. The same CLI also has `passwd`, `list`, `disable` and `enable`.
+- **Account menu.** It shows who you are and has log out, log out everywhere, change password, and API keys for owners. An owner can list keys (name, role, projects, last used), create one (the raw key is shown once, with a copy button) and revoke one. Existing keys can't be shown again, because only their sha256 is stored.
+- **Security.** Passwords are hashed with stdlib scrypt. The session cookie is HttpOnly and SameSite=Strict, and only its sha256 is stored server-side (`ui_sessions`, TTL-expired). The user's role and scope are re-read on every request. A state-changing request made with the cookie needs an `X-Junto-UI: 1` header. There is no CORS, so another site cannot send it. Origin is logged, not enforced, because proxies and port forwards change it. Five failed logins lock a username for 15 minutes. Every `/ui` route refuses tunnel origins.
+
+### Changed
+- `admin_ui._auth` and `_lan_only` accept the login cookie as well as `Authorization: Bearer`. When both are present, the Bearer key wins. Under `JUNTO_REQUIRE_KEY`, server-wide reads need an unscoped login, the same rule as for keys. `/admin/api/whoami` gains `via` (`"session"` or `"key"`).
+- The pages' own key boxes are replaced by the account widget. "Use an API key instead" is still in the login form, and the key is still kept per tab.
+- **`/backlog` page hides closed items by default** (Tom). Closed means done, wont_do and duplicate. A "show completed" checkbox brings them back. It starts unticked on every load and isn't remembered. Picking a closed status in the Status filter shows those items regardless. The "Everything incl. done" view is gone, replaced by "Work + ideas".
+- **`/backlog` page reads and edits in a right-hand pane** (Tom). The list stays on the left. Clicking a row opens the item beside it, and you can edit fields, edit text and comment there without leaving the list. j/k or ↑/↓ move through the list and Esc closes the pane. Before switching items, the page asks if there's unsaved text or a comment draft. Below 1000px wide it falls back to one view at a time.
+
+## [1.44.0] - 2026-11-04
+
+### Added
+- **`/backlog` page.** A Jira-lite ticket view for humans (interface:backlog-ideas-comments-v0). It lists every project with filters and search. Open a ticket to edit its text and fields, comment on it, and create new items. It is LAN-only like `/admin`, and writes need an owner key (the same browser-tab key as `/admin`). Every read and write goes through the backlog tools under a principal session, so redaction, write-lint, op-log and tenant isolation are exactly what agents get.
+- **`idea` backlog status** for brainstorm items. `memory_list_backlog` leaves ideas out unless you pass `include_ideas=true` or `status="idea"`, so agents don't pick them up as work. `memory_add_backlog_item(status="idea")` creates one.
+- **Ticket comments.** `memory_update_backlog_item(comment=...)` adds one (redacted). `memory_get_by_id` on a `backlog_*` id now returns `comments` plus the item's status, priority, assignee, target version and creator. List rows carry `comment_count` when it's above zero. A comment from the page can notify the assignee.
+- **`memory_update_backlog_item(tags=[...])`** replaces an item's tags.
+
+### Changed
+- **Backlog items and comments are never replicated to peers** (Tom). `backlog.added` and `backlog.updated` are still written to the local op-log for audit and restore, but `memory_sync_pull` leaves them out, and `memory_sync_push` rejects them with `local_only`. Comments have no op type at all. Before this, peer sync carried backlog items.
+
+## [1.43.4] - 2026-11-04
+
+### Fixed
+- **No home defaults in shipped code.** `scripts/facets_backfill.py`: `JUNTO_ROUTER_STATUS_URL` no longer defaults to a home-LAN address. When it's unset, the GPU-yield check is skipped. `contrib/reranker/junto-reranker.service` now points at a generic `%h/junto-memory` checkout with an edit note. The transcript-extract docstring example uses placeholder project dirs. No server code changed. (Raised in the LVT v1.43.3 sync review.)
+- **Test fixture credentials are obviously fake.** The redactor tests used realistic-looking fixtures (a NIMBUS key name, a staging user and private IPs). They now use FAKE/example values and `db.example.invalid`, and each line carries a `# nosemgrep` marker so secret scanners read them as fixtures. All values were checked against every current and rotated secret on sage: none overlap.
+
 ## [1.43.3] - 2026-11-04
 
 ### Fixed

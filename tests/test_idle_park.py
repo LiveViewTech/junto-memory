@@ -103,6 +103,11 @@ class _FakeMessages:
     def insert_one(self, doc):
         self.docs.append(doc)
 
+    def update_many(self, flt, upd):
+        for d in self.docs:
+            if all(d.get(k) == v for k, v in flt.items()):
+                d.update(upd["$set"])
+
 
 class _FakeDb:
     def __init__(self):
@@ -146,17 +151,28 @@ async def test_wrapper_notes_then_delegates():
     assert seen == ["memory_query"] and KEY in idle_park._timers
 
 
+def _fresh_iso(minutes_ago=1):
+    from datetime import timedelta
+
+    from shared_memory.helpers import utc_now
+    return (utc_now() - timedelta(minutes=minutes_ago)).isoformat().replace("+00:00", "Z")
+
+
 class _FakeStatus:
-    def __init__(self, tokens):
+    def __init__(self, tokens, reported_at=None):
         self.tokens = tokens
+        self.reported_at = reported_at
 
     def find_one(self, query, projection=None):
-        return None if self.tokens is None else {"instance": query["instance"], "context_tokens": self.tokens}
+        if self.tokens is None:
+            return None
+        return {"instance": query["instance"], "context_tokens": self.tokens,
+                "context_reported_at": self.reported_at or _fresh_iso()}
 
 
 class _StatusDb:
-    def __init__(self, tokens):
-        self.agent_status = _FakeStatus(tokens)
+    def __init__(self, tokens, reported_at=None):
+        self.agent_status = _FakeStatus(tokens, reported_at)
 
 
 @pytest.mark.parametrize("tokens,expected", [(150_000, 0), (200_000, 50), (600_000, 50), (None, 50)])
@@ -166,6 +182,23 @@ def test_min_context_gate(monkeypatch, tokens, expected):
     monkeypatch.setattr(push_control, "get_effective_config",
                         lambda db, p: {"idle_park_minutes": 50, "idle_park_min_context": 200_000})
     assert idle_park._threshold_from_config(_StatusDb(tokens), "junto", "memory") == expected
+
+
+def test_stale_gauge_counts_as_unknown():
+    # 20h-old reading (an agent moved to a host with no reporter): unknown, not 243K.
+    stale = _StatusDb(243_084, reported_at=_fresh_iso(minutes_ago=20 * 60))
+    assert idle_park._reported_context_tokens(stale, "sageMachine") is None
+    fresh = _StatusDb(243_084, reported_at=_fresh_iso(minutes_ago=5))
+    assert idle_park._reported_context_tokens(fresh, "sageMachine") == 243_084
+
+
+def test_stale_low_gauge_no_longer_suppresses_nudge(monkeypatch):
+    from shared_memory import push_control
+
+    monkeypatch.setattr(push_control, "get_effective_config",
+                        lambda db, p: {"idle_park_minutes": 50, "idle_park_min_context": 200_000})
+    stale_low = _StatusDb(50_000, reported_at=_fresh_iso(minutes_ago=600))
+    assert idle_park._threshold_from_config(stale_low, "junto", "memory") == 50
 
 
 # --- Phase 2: auto-reset (design:idle-park-autoreset-v0) -------------------------
@@ -566,7 +599,7 @@ class _AutoresetDb(_PolicyDb):
 
         class _Status:
             def find_one(_s, q, proj=None):
-                return {"context_tokens": tokens} if tokens else None
+                return {"context_tokens": tokens, "context_reported_at": _fresh_iso()} if tokens else None
         self.agent_status = _Status()
 
 
@@ -668,3 +701,22 @@ def test_server_policy_fills_in_when_project_has_none(monkeypatch):
 def test_valid_timezone():
     assert idle_park.valid_timezone("America/Denver")
     assert not idle_park.valid_timezone("Mountain") and not idle_park.valid_timezone(None)
+
+
+async def test_new_nudge_supersedes_unread_old_one_and_carries_ttl(monkeypatch):
+    """juntoTom msg_d70227a93049: 96 unread nudges piled up for one closed
+    terminal and replayed in a burst. Only the newest stays pending."""
+    from shared_memory.tools import messaging
+
+    async def fake_notify(project, agent, packet=None):
+        pass
+
+    monkeypatch.setattr(messaging, "_notify_inbox_for_send", fake_notify)
+    db = _FakeDb()
+    first = await idle_park._send_nudge(db, "junto", "memory", 50)
+    second = await idle_park._send_nudge(db, "junto", "memory", 50)
+    other = await idle_park._send_nudge(db, "junto", "inbox", 50)
+    by_id = {d["_id"]: d for d in db.messages.docs}
+    assert by_id[first]["status"] == "completed" and by_id[first]["superseded_by"] == second
+    assert by_id[second]["status"] == "pending" and by_id[other]["status"] == "pending"
+    assert by_id[second]["expire_at"] > by_id[second]["created_at"]

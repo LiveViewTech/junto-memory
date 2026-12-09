@@ -105,6 +105,7 @@ def _count_agent_impact(db, from_project: str, from_agent: str) -> Dict[str, int
     })
     counts["agent_status"] = db.agent_status.count_documents({
         "instance": from_agent,
+        "project": {"$in": [from_project, None]},
     })
     counts["compaction_events"] = db.compaction_events.count_documents({
         "agent": from_agent,
@@ -257,9 +258,11 @@ def _apply_agent_renames_mongo(
         )
         results["agent_directory"] = r.modified_count
 
-    # agent_status — keyed only on instance (unique). 1h TTL anyway, so we
-    # can delete-and-let-heartbeat-rewrite. Cleaner: just delete.
-    r = db.agent_status.delete_many({"instance": from_agent})
+    # agent_status — keyed on (project, instance); project None = an
+    # unresolved reporter row. Heartbeat/reporter rewrite it, so just delete
+    # this project's row and the unresolved one (never another project's).
+    r = db.agent_status.delete_many({"instance": from_agent,
+                                     "project": {"$in": [from_project, None]}})
     results["agent_status_dropped"] = r.deleted_count
 
     # compaction_events — agent only

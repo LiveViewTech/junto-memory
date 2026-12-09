@@ -5,6 +5,7 @@ from typing import List, Optional
 
 from mcp.server.fastmcp import Context
 
+from shared_memory import roles as roles_mod
 from shared_memory.app import mcp
 from shared_memory.auth import collection_allowed
 from shared_memory.clients import get_chroma
@@ -50,14 +51,24 @@ async def memory_search_global(
     # Search all project collections
     collections = await chroma.list_collections()
     _me = active_sessions.get(session_id)
+    # Role/tech-scoped records are visible only to sessions holding that
+    # role/tech (design:agent-roles-v0 §6), even in a global search.
+    _scope_keys = roles_mod.scope_keys((_me or {}).get("roles") or [],
+                                       (_me or {}).get("tech") or [])
     for col in collections:
         if ((col.name.startswith(PROJECT_PREFIX) or col.name.startswith(SHARED_PREFIX))
                 and collection_allowed(_me, col.name)):  # tenant isolation R5
+            _where = where_filter
+            if col.name == roles_mod.SCOPED_COLLECTION:
+                if not _scope_keys:
+                    continue
+                _where = {"$and": [{k: v} for k, v in where_filter.items()]
+                          + [{"scope_key": {"$in": _scope_keys}}]}
             try:
                 results = await col.query(
                     query_texts=[query],
                     n_results=min(5, limit),
-                    where=where_filter
+                    where=_where
                 )
 
                 if results["documents"] and results["documents"][0]:

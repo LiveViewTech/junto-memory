@@ -163,3 +163,27 @@ def test_execute_dont_ask_is_generic():
     assert t03 is not None, "execute-dont-ask rule missing"
     assert "APPROVAL CONTRACT" in t03["rule"], "must defer to a per-fleet approval contract"
     assert "RECOVERABILITY" in t03["rule"], "must keep the recoverability principle"
+
+
+def test_fleet_local_global_is_not_an_orphan(monkeypatch):
+    # A per-server policy (e.g. secrets_internal_network on Tom's fleet) lives
+    # only in that server's DB on purpose; it must not be reported as drift.
+    monkeypatch.setattr(gg, "GLOBAL_GUIDELINES", CODE)
+    local = {**_row("secrets_internal_network", "fleet rule", 23), "fleet_local": True}
+    db = _FakeDB([_row("g1", "rule one", 2), _row("g2", "rule two", 5), local])
+    r = gg.seed_global_guidelines(db)
+    assert r["orphans"] == 0
+    assert db.guidelines.docs["secrets_internal_network"]["rule"] == "fleet rule"  # untouched
+
+
+def test_invariant_flag_round_trips_without_churn(monkeypatch):
+    code = [{"name": "inv", "priority": 1, "rule": "r", "invariant": True},
+            {"name": "g", "priority": 2, "rule": "s"}]
+    monkeypatch.setattr(gg, "GLOBAL_GUIDELINES", code)
+    # a pre-existing row with no invariant field equals a non-invariant code row
+    db = _FakeDB([_row("inv", "r", 1), _row("g", "s", 2)])
+    r = gg.seed_global_guidelines(db)
+    assert (r["updated"], r["unchanged"]) == (1, 1)
+    assert db.guidelines.docs["inv"]["invariant"] is True
+    assert "invariant" not in db.guidelines.docs["g"]
+    assert gg.seed_global_guidelines(db)["unchanged"] == 2

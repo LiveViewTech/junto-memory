@@ -60,7 +60,7 @@ def test_history_buckets_by_ten_minutes():
             pass
 
         def update_one(self, q, change, upsert=False):
-            self.rows[(q["instance"], q["bucket"])] = change["$set"]
+            self.rows[(q.get("project"), q["instance"], q["bucket"])] = change["$set"]
 
     class _HDB:
         context_history = _Hist()
@@ -69,6 +69,6 @@ def test_history_buckets_by_ten_minutes():
     cs._history_indexed = False
     for minute in (1, 4, 9, 12):
         cs.record_history(db, "pipeline", 400000 + minute, 1000000, NOW.replace(minute=minute))
-    buckets = sorted(b.minute for (_, b) in db.context_history.rows)
+    buckets = sorted(b.minute for (_, _, b) in db.context_history.rows)
     assert buckets == [0, 10]
-    assert db.context_history.rows[("pipeline", NOW.replace(minute=0))]["context_tokens"] == 400009
+    assert db.context_history.rows[(None, "pipeline", NOW.replace(minute=0))]["context_tokens"] == 400009

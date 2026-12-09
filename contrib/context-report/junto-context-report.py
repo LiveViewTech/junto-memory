@@ -62,6 +62,7 @@ GAP_RE = re.compile(r"\s{8,}")  # right-aligned hint text sharing the input row
 
 _pids = {}  # agent -> every local pid carrying JUNTO_AGENT (for the tmux pane lookup)
 _homes = {}  # (agent, cwd) -> the claude process's HOME (transcripts live under it)
+_projects = {}  # agent -> JUNTO_PROJECT from its env, when the launcher set one
 
 
 def running_agents():
@@ -83,6 +84,8 @@ def running_agents():
         except OSError:
             continue
         _pids.setdefault(agent, []).append(int(pid))
+        if env.get("JUNTO_PROJECT"):
+            _projects.setdefault(agent, env["JUNTO_PROJECT"])
         _homes.setdefault((agent, cwd), env.get("CLAUDE_CONFIG_DIR") or
                           os.path.join(env.get("HOME") or os.path.expanduser("~"), ".claude"))
         yield agent, cwd
@@ -207,6 +210,10 @@ def collect(details=None):
             "written_at": m.get("written_at"),
             "source": m.get("source"),
         })
+        # Optional (interface:context-self-report-v0 v0.3.0): the server keys the
+        # gauge by (project, instance) and resolves the project itself when absent.
+        if _projects.get(agent):
+            reports[-1]["project"] = _projects[agent]
     return reports
 
 

@@ -188,3 +188,53 @@ def test_delete_without_scope_refuses_when_ambiguous(monkeypatch):
     res = _run(FakeDB(col), monkeypatch, action="delete", name="r")
     assert "error" in res
     assert col.deletes == 0 and len(col.docs) == 2
+
+
+def test_project_set_cannot_reuse_an_invariant_name(monkeypatch):
+    # design:agent-roles-v0 §4 layer 1: a project/role rule named like an
+    # invariant would read as an override, so it is refused.
+    col = FakeGuidelines([{"name": "inv", "scope": "global", "rule": "r", "invariant": True}])
+    res = _run(FakeDB(col), monkeypatch, action="set", name="inv", rule="x", scope="nimbus")
+    assert res.get("rejected") is True and "INVARIANT" in res["error"]
+    assert col.writes == 0
+
+
+def test_project_set_may_reuse_a_plain_global_name(monkeypatch):
+    col = FakeGuidelines([{"name": "g", "scope": "global", "rule": "r"}])
+    res = _run(FakeDB(col), monkeypatch, action="set", name="g", rule="x", scope="nimbus")
+    assert res.get("status") == "created"
+
+
+def test_list_reports_invariant_flag(monkeypatch):
+    col = FakeGuidelines([{"name": "inv", "scope": "global", "rule": "r", "invariant": True},
+                          {"name": "g", "scope": "global", "rule": "r"}])
+    col.find = lambda q: _Sortable(FakeGuidelines.find(col, q))
+    res = _run(FakeDB(col), monkeypatch, action="list")
+    assert {g["name"]: g["invariant"] for g in res["guidelines"]} == {"inv": True, "g": False}
+
+
+class _Sortable(list):
+    def sort(self, *a, **k):
+        return self
+
+
+def test_owner_name_suffixes_first_owner_phrase(monkeypatch):
+    monkeypatch.setattr(gl.config, "SERVER_OWNER_NAME", "Ada")
+    rule = f"Ask {gl.OWNER_PHRASE}. Then {gl.OWNER_PHRASE} decides."
+    assert gl._with_owner(rule) == f"Ask {gl.OWNER_PHRASE} (Ada). Then {gl.OWNER_PHRASE} decides."
+
+
+def test_owner_name_unset_leaves_rule_alone(monkeypatch):
+    monkeypatch.setattr(gl.config, "SERVER_OWNER_NAME", "")
+    rule = f"Ask {gl.OWNER_PHRASE}."
+    assert gl._with_owner(rule) == rule
+
+
+def test_shipped_invariants_carry_the_owner_phrase_verbatim():
+    # The serve-time suffix only works if the shipped (b)/(c) text keeps the phrase.
+    from shared_memory.global_guidelines import GLOBAL_GUIDELINES
+    inv = {g["name"]: g["rule"] for g in GLOBAL_GUIDELINES if g.get("invariant")}
+    assert set(inv) == {"invariant_destructive_gate", "invariant_guideline_approval",
+                        "invariant_restart_ok"}
+    assert gl.OWNER_PHRASE in inv["invariant_guideline_approval"]
+    assert gl.OWNER_PHRASE in inv["invariant_restart_ok"]

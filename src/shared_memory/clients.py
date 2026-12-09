@@ -170,6 +170,13 @@ _mongo_client = None
 _mongo_db = None
 
 
+def _migrate_agent_status_key(agent_status) -> None:
+    """agent_status unique key: instance -> (project, instance). Idempotent."""
+    if "instance_1" in agent_status.index_information():
+        agent_status.drop_index("instance_1")
+    agent_status.create_index([("project", 1), ("instance", 1)], unique=True)
+
+
 def _migrate_messages_ttl(messages):
     """Differential-TTL migration for the messages collection (Stage 5 / lanes-C).
 
@@ -289,8 +296,11 @@ def get_mongo():
         _migrate_messages_ttl(messages)
 
         # Ensure indexes for agent_status collection
+        # Keyed by (project, instance) since interface:context-self-report-v0
+        # v0.3.0; project=None marks an unresolved box-reporter row. Drop the
+        # old instance-only unique index first (idempotent on every boot).
         agent_status = _mongo_db.agent_status
-        agent_status.create_index("instance", unique=True)
+        _migrate_agent_status_key(agent_status)
         agent_status.create_index("last_heartbeat", expireAfterSeconds=3600)  # TTL: 1 hour stale
 
         # Ensure indexes for checklists collection

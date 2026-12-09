@@ -9,9 +9,12 @@ GET  /admin/api/agents         agents with context gauge + idle-park membership
 GET  /admin/api/alerts         push-control alerts
 POST /admin/api/alerts/ack     acknowledge an alert        (owner key)
 GET  /admin/api/changes        change log of settings writes
+GET  /admin/api/roles          role registry (incl. retired) + tech in use
+POST /admin/api/roles          add / update / retire / reactivate a role (owner key)
+POST /admin/api/agents/roles   set one agent's profile roles      (owner key)
 
 Reads are LAN-open like /dashboard. Writes need an OWNER-role API key
-(Authorization: Bearer). Every /admin request arriving through the public
+(Authorization: Bearer) or an owner's login cookie (ui_auth.py). Every /admin request arriving through the public
 tunnel is refused, so the page stays LAN-only even if a tunnel route is added.
 
 ADDING A SETTING: put it in the owning module's CONFIG_KEYS (push_control or
@@ -100,7 +103,12 @@ def _mask(key, value):
 
 
 def _auth(request) -> Dict[str, Any]:
-    """{'ok': bool, 'name', 'role', 'error', 'status'} for the request's Bearer key."""
+    """{'ok', 'name', 'role', 'projects', 'via', 'error', 'status'} for the request.
+
+    A Bearer key wins when present; otherwise the human login cookie
+    (ui_auth.session_user). A cookie-authenticated POST must pass the CSRF
+    check (X-Junto-UI header + same origin) or it is refused."""
+    from shared_memory import ui_auth
     from shared_memory.auth import detect_tunnel_origin, parse_bearer_token, validate_api_key
 
     headers = [(k.lower(), v) for k, v in request.headers.raw]
@@ -108,12 +116,19 @@ def _auth(request) -> Dict[str, Any]:
         return {"ok": False, "status": 403, "error": "admin is LAN-only"}
     key = parse_bearer_token(headers)
     if not key:
-        return {"ok": False, "status": 401, "error": "no API key"}
+        s = ui_auth.session_user(request)
+        if not s:
+            return {"ok": False, "status": 401, "error": "not logged in"}
+        if not s["csrf_ok"]:
+            return {"ok": False, "status": 403, "error": "missing X-Junto-UI header"}
+        return {"ok": s["role"] in OWNER_ROLES, "status": 403, "error": "owner role required",
+                "name": s["name"], "role": s["role"], "projects": s["projects"], "via": "session"}
     rec = validate_api_key(key)
     if not rec:
         return {"ok": False, "status": 401, "error": "invalid or revoked key"}
     return {"ok": rec.get("role") in OWNER_ROLES, "status": 403,
-            "error": "owner role required", "name": rec.get("name"), "role": rec.get("role")}
+            "error": "owner role required", "name": rec.get("name"), "role": rec.get("role"),
+            "projects": rec.get("projects") or [], "via": "key"}
 
 
 def _lan_only(request) -> Optional[Any]:
@@ -136,7 +151,14 @@ def _lan_only(request) -> Optional[Any]:
     if auth.REQUIRE_KEY:
         key = auth.parse_bearer_token(headers)
         if not key:
-            return JSONResponse({"error": "no API key"}, status_code=401)
+            # A logged-in human (ui_auth) counts as a key: same unscoped rule.
+            from shared_memory import ui_auth
+            s = ui_auth.session_user(request)
+            if not s:
+                return JSONResponse({"error": "no API key"}, status_code=401)
+            if s["projects"]:
+                return JSONResponse({"error": "server-wide view: requires an unscoped login"}, status_code=403)
+            return None
         rec = auth.validate_api_key(key)
         if not rec:
             return JSONResponse({"error": "invalid or revoked key"}, status_code=401)
@@ -250,8 +272,13 @@ def apply_setting(db, actor: str, body: Dict[str, Any]) -> Dict[str, Any]:
 
 def agents_payload(db) -> Dict[str, Any]:
     from shared_memory import push_control
+    from shared_memory.helpers import normalize_project
 
-    status = {d.get("instance"): d for d in db.agent_status.find({})}
+    # (project, instance) keyed since context-self-report-v0 v0.3.0; a None
+    # project is an unresolved reporter row, used when the project has none.
+    status = {(d.get("project"), d.get("instance")): d for d in db.agent_status.find({})}
+    profiles = {(d.get("project"), d.get("name")): (d.get("profile") or {})
+                for d in db.registered_agents.find({}, {"project": 1, "name": 1, "profile": 1})}
     rows = []
     seen = set()
     for d in db.agent_directory.find({}).sort("last_seen", -1).limit(200):
@@ -259,13 +286,19 @@ def agents_payload(db) -> Dict[str, Any]:
         if not inst or (inst, proj) in seen:
             continue
         seen.add((inst, proj))
-        st = status.get(inst, {})
+        st = status.get((normalize_project(proj) if proj else None, inst))
+        if not st or st.get("context_tokens") is None:
+            st = status.get((None, inst)) or st or {}
         cfg = push_control.get_effective_config(db, proj)
         optout = {a.strip() for a in str(cfg.get("idle_park_optout") or "").split(",")}
         auto = {a.strip() for a in str(cfg.get("idle_park_autoreset") or "").split(",")}
         rows.append({
             "instance": inst, "project": proj,
             "role": d.get("role_description", ""),
+            "roles": d.get("roles") or [],
+            "tech": d.get("tech") or [],
+            "profile_roles": profiles[(proj, inst)].get("roles") if (proj, inst) in profiles else None,
+            "registered": (proj, inst) in profiles,
             "last_seen": _jsonable(d.get("last_seen")),
             "context_tokens": st.get("context_tokens"),
             "context_pct": st.get("context_pct"),
@@ -273,6 +306,56 @@ def agents_payload(db) -> Dict[str, Any]:
             "idle_park": "opt-out" if inst in optout else ("auto-reset" if inst in auto else "nudge"),
         })
     return {"agents": rows}
+
+
+def apply_role_change(db, actor: str, body: Dict[str, Any]) -> Dict[str, Any]:
+    """POST /admin/api/roles: {action: add|update|retire|reactivate, name, ...}."""
+    from shared_memory import roles as roles_mod
+    action, name = body.get("action"), (body.get("name") or "").strip().lower()
+    if not name:
+        return {"error": "name required"}
+    if action in ("add", "update"):
+        aliases = body.get("aliases")
+        if isinstance(aliases, str):
+            aliases = [a.strip() for a in aliases.split(",") if a.strip()]
+        return roles_mod.upsert_role(db, name, body.get("description"), aliases,
+                                     body.get("technical"), actor, mode=action)
+    if action in ("retire", "reactivate"):
+        return roles_mod.set_role_status(
+            db, name, "retired" if action == "retire" else "active", actor)
+    return {"error": f"unknown action {action!r}"}
+
+
+def set_agent_roles(db, actor: str, body: Dict[str, Any]) -> Dict[str, Any]:
+    """POST /admin/api/agents/roles: {project, agent, roles: [..]} → the agent's
+    stored profile.roles (other profile fields kept). Applies at its next
+    session start."""
+    from shared_memory import roles as roles_mod
+    from shared_memory.helpers import normalize_project, utc_now
+    project, agent = normalize_project(body.get("project") or ""), body.get("agent") or ""
+    raw = body.get("roles")
+    if not project or not agent or not isinstance(raw, list):
+        return {"error": "project, agent and roles (list) required"}
+    reg = roles_mod.load_registry(db)
+    clean, _, unknown = roles_mod.normalize_roles(raw, reg)
+    if unknown:
+        return {"error": roles_mod.unknown_role_message(unknown[0], reg)}
+    row = db.registered_agents.find_one({"project": project, "name": agent}, {"profile": 1})
+    if row is None:
+        return {"error": f"{agent}@{project} has no roster row yet; it gets one at its next session start"}
+    profile = dict(row.get("profile") or {})  # profile may be absent or null
+    profile["roles"] = clean
+    db.registered_agents.update_one({"_id": row["_id"]},
+                                    {"$set": {"profile": profile, "updated_at": utc_now()}})
+    try:
+        db.config_changes.insert_one({
+            "ts": utc_now(), "actor": actor, "section": "agent_roles",
+            "scope": project, "key": agent, "action": "set", "requested": clean,
+            "effective_before": None, "effective_after": clean})
+    except Exception as e:  # noqa: BLE001
+        log.warning("admin: change log write failed (%s)", e)
+    return {"ok": True, "project": project, "agent": agent, "roles": clean,
+            "note": "applies at the agent's next session start"}
 
 
 def register_admin_routes(mcp, get_mongo) -> None:
@@ -301,7 +384,7 @@ def register_admin_routes(mcp, get_mongo) -> None:
         a = _auth(request)
         if a.get("name") is None:
             return JSONResponse({"error": a["error"]}, status_code=a["status"])
-        return JSONResponse({"name": a["name"], "role": a["role"], "can_write": a["ok"]})
+        return JSONResponse({"name": a["name"], "role": a["role"], "can_write": a["ok"], "via": a.get("via")})
 
     @mcp.custom_route("/admin/api/projects", methods=["GET"])
     async def admin_projects(request):
@@ -344,6 +427,45 @@ def register_admin_routes(mcp, get_mongo) -> None:
         if err:
             return err
         return JSONResponse(agents_payload(db))
+
+    @mcp.custom_route("/admin/api/roles", methods=["GET", "POST"])
+    async def admin_roles(request):
+        db, err = _db_or_error()
+        if err:
+            return err
+        from shared_memory import roles as roles_mod
+        if request.method == "GET":
+            blocked = _lan_only(request)
+            if blocked:
+                return blocked
+            return JSONResponse(json.loads(json.dumps({
+                "roles": roles_mod.list_roles(db, include_retired=True),
+                "tech": roles_mod.tech_usage(db)}, default=_jsonable)))
+        a = _auth(request)
+        if not a["ok"]:
+            return JSONResponse({"error": a["error"]}, status_code=a["status"])
+        try:
+            body = json.loads(await request.body() or b"{}")
+        except ValueError:
+            return JSONResponse({"error": "body must be JSON"}, status_code=400)
+        result = apply_role_change(db, f"admin-ui:{a['name']}", body)
+        return JSONResponse(json.loads(json.dumps(result, default=_jsonable)),
+                            status_code=400 if result.get("error") else 200)
+
+    @mcp.custom_route("/admin/api/agents/roles", methods=["POST"])
+    async def admin_agent_roles(request):
+        db, err = _db_or_error()
+        if err:
+            return err
+        a = _auth(request)
+        if not a["ok"]:
+            return JSONResponse({"error": a["error"]}, status_code=a["status"])
+        try:
+            body = json.loads(await request.body() or b"{}")
+        except ValueError:
+            return JSONResponse({"error": "body must be JSON"}, status_code=400)
+        result = set_agent_roles(db, f"admin-ui:{a['name']}", body)
+        return JSONResponse(result, status_code=400 if result.get("error") else 200)
 
     @mcp.custom_route("/admin/api/alerts", methods=["GET"])
     async def admin_alerts(request):

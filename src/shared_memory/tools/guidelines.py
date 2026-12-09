@@ -4,6 +4,7 @@ import json
 
 from mcp.server.fastmcp import Context
 
+from shared_memory import config
 from shared_memory.app import mcp
 from shared_memory.clients import get_mongo
 from shared_memory.helpers import utc_now_iso
@@ -28,10 +29,38 @@ GLOBAL_WRITE_REFUSAL = (
 )
 
 
-def get_guidelines_for_session(project: str = None) -> list:
+# A project or role rule may not reuse an invariant's name: it would read as an
+# override of a rule no layer may override (design:agent-roles-v0 §4, Tom
+# 2026-12-03). Name-level only; the semantic conflict check is guideline_conflicts.check_rule.
+INVARIANT_SHADOW_REFUSAL = (
+    "'{name}' is a global INVARIANT guideline; no project or role rule may use "
+    "its name. Pick another name. Invariants change only in code, with the "
+    "approval of the human who owns this server (src/shared_memory/global_guidelines.py)."
+)
+
+OWNER_PHRASE = "the human who owns this Junto server"
+
+
+def _with_owner(rule: str) -> str:
+    """Name the server owner inside an invariant rule when JUNTO_OWNER_NAME is set.
+
+    Only the first occurrence of OWNER_PHRASE is suffixed ("... server (Name)");
+    the stored rule text stays generic, so the public code ships no names.
+    """
+    owner = config.SERVER_OWNER_NAME
+    if not owner or OWNER_PHRASE not in rule:
+        return rule
+    return rule.replace(OWNER_PHRASE, f"{OWNER_PHRASE} ({owner})", 1)
+
+
+def get_guidelines_for_session(project: str = None, roles: list = None) -> list:
     """Fetch all applicable guidelines for a session.
 
-    Returns global guidelines + project-specific guidelines, sorted by priority.
+    Returns global + role (scope "role:<name>", design:agent-roles-v0) +
+    project guidelines, sorted by priority. Each row's `scope` names its layer;
+    precedence on a conflict is invariant > project > role > global.
+    A global row with invariant=True comes back as scope "invariant" and sorts
+    ahead of every other row (design:agent-roles-v0 §4, layer 1).
     Called internally by memory_start_session.
     """
     db = get_mongo()
@@ -44,8 +73,8 @@ def get_guidelines_for_session(project: str = None) -> list:
     for doc in db.guidelines.find({"scope": "global", "active": True}).sort("priority", 1):
         guidelines.append({
             "name": doc["name"],
-            "scope": "global",
-            "rule": doc["rule"],
+            "scope": "invariant" if doc.get("invariant") else "global",
+            "rule": _with_owner(doc["rule"]) if doc.get("invariant") else doc["rule"],
             "priority": doc.get("priority", 50),
         })
 
@@ -60,8 +89,18 @@ def get_guidelines_for_session(project: str = None) -> list:
                 "priority": doc.get("priority", 50),
             })
 
-    # Sort by priority (lower = more important)
-    guidelines.sort(key=lambda g: g["priority"])
+    # Role guidelines (one layer per declared role)
+    for role in roles or []:
+        for doc in db.guidelines.find({"scope": f"role:{role}", "active": True}).sort("priority", 1):
+            guidelines.append({
+                "name": doc["name"],
+                "scope": f"role:{role}",
+                "rule": doc["rule"],
+                "priority": doc.get("priority", 50),
+            })
+
+    # Invariants first, then by priority (lower = more important)
+    guidelines.sort(key=lambda g: (g["scope"] != "invariant", g["priority"]))
 
     return guidelines
 
@@ -136,6 +175,17 @@ async def memory_guidelines(
         delete - Remove a guideline by name (+ scope when the name exists in
                  several projects)
         get    - Get a single guideline by name (+ scope, same rule)
+        check  - Dry run: run the conflict check for `rule` at `scope`
+                 (project or role:<name>) WITHOUT writing anything
+
+    CONFLICT CHECK (design:agent-roles-v0 §4, advisory): `set` and `check` on a
+    project or role rule compare it with the invariant, global and other-layer
+    rules an agent can hold alongside it, using the local judge model. The
+    reply carries `conflict_check` {status, conflicts: [{name, scope, layer,
+    wins, meaning}], note}. `wins` follows invariant > project > role > global
+    ("existing" = your rule loses where they clash; "ambiguous" = same layer).
+    It never blocks the write; hits are uncalibrated, so read each one. It can
+    take tens of seconds (one model call per ~14K chars of compared rules).
 
     ⛔ GLOBAL SCOPE IS READ-ONLY THROUGH THIS TOOL. `set` and `delete` on a
     global-scope guideline are refused with an error — global rules are
@@ -144,18 +194,35 @@ async def memory_guidelines(
     (scope=<project>) remain fully writable.
 
     Args:
-        action: One of: list, set, delete, get
+        action: One of: list, set, delete, get, check
         name: Guideline name (e.g., "freshness_check", "function_registry").
             Unique per scope: the same name can be set once in each project.
         rule: The behavioral rule text. Be explicit — agents will follow this literally.
-        scope: "global" (all projects) or a project name for project-specific rules
+        scope: "global" (all projects), a project name for project-specific rules,
+            or "role:<name>" for every agent holding that role in any project
+            (design:agent-roles-v0; Tom approves role rules like global ones)
         priority: 1-100, lower = shown first. Default 50.
     """
     db = get_mongo()
     if db is None:
         return json.dumps({"error": "MongoDB not available"})
 
-    normalized_scope = scope.lower().replace("-", "_").replace(" ", "_")
+    if (scope or "").strip().lower().startswith(("role:", "tech:")):
+        # design:agent-roles-v0: role layer. Same name normalization as
+        # start_session's roles, so "role:Tester" lands on "role:qa".
+        from shared_memory import roles as roles_mod
+        try:
+            _kind, _rname = roles_mod.parse_scope(
+                scope, roles_mod.load_registry(db), known_only=(action == "set"))
+        except ValueError as e:
+            return json.dumps({"error": str(e)})
+        if _kind != "role":
+            return json.dumps({"error": "tech-scoped guidelines are not supported "
+                                        "(design:agent-roles-v0 §4); use scope='role:<name>' "
+                                        "or record a tech-scoped learning"})
+        normalized_scope = f"role:{_rname}"
+    else:
+        normalized_scope = scope.lower().replace("-", "_").replace(" ", "_")
 
     if action == "list":
         query = {}
@@ -170,6 +237,7 @@ async def memory_guidelines(
                 "rule": doc["rule"],
                 "priority": doc.get("priority", 50),
                 "active": doc.get("active", True),
+                "invariant": bool(doc.get("invariant")),
                 "updated": doc.get("updated", ""),
                 "updated_by": doc.get("updated_by", ""),
             })
@@ -180,6 +248,9 @@ async def memory_guidelines(
             return json.dumps({"error": GLOBAL_WRITE_REFUSAL, "scope": "global", "rejected": True})
         if not name or not rule:
             return json.dumps({"error": "Both 'name' and 'rule' are required for set action"})
+        if db.guidelines.find_one({"name": name, "scope": "global", "invariant": True}):
+            return json.dumps({"error": INVARIANT_SHADOW_REFUSAL.format(name=name),
+                               "scope": normalized_scope, "rejected": True})
 
         now = utc_now_iso()
         # Keyed on (name, scope): the same rule name can exist once per project
@@ -209,7 +280,10 @@ async def memory_guidelines(
         except Exception:
             pass
 
-        return json.dumps({"status": action_taken, "name": name, "scope": normalized_scope, "priority": priority})
+        from shared_memory.guideline_conflicts import check_rule
+        conflict_check = await check_rule(db, name, normalized_scope, rule)
+        return json.dumps({"status": action_taken, "name": name, "scope": normalized_scope,
+                           "priority": priority, "conflict_check": conflict_check})
 
     elif action == "delete":
         if not name:
@@ -251,5 +325,16 @@ async def memory_guidelines(
             "updated": doc.get("updated", ""),
         }, indent=2)
 
+    elif action == "check":
+        if normalized_scope == "global":
+            return json.dumps({"error": "check needs scope=<project> or role:<name>; "
+                                        "global rules are code-managed"})
+        if not rule:
+            return json.dumps({"error": "'rule' is required for check action"})
+        from shared_memory.guideline_conflicts import check_rule
+        result = await check_rule(db, name or "", normalized_scope, rule)
+        return json.dumps({"status": "checked", "name": name, "scope": normalized_scope,
+                           "written": False, "conflict_check": result}, indent=2)
+
     else:
-        return json.dumps({"error": f"Unknown action '{action}'. Use: list, set, delete, get"})
+        return json.dumps({"error": f"Unknown action '{action}'. Use: list, set, delete, get, check"})

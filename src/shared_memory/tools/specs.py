@@ -1,14 +1,19 @@
 """Spec management tools - versioned specifications with owner enforcement."""
 
 import json
-from typing import List
+from typing import List, Optional
 
 from mcp.server.fastmcp import Context
 
 from shared_memory.app import mcp
 from shared_memory.auth import collection_allowed
 from shared_memory.clients import get_chroma, get_mongo
-from shared_memory.config import MAX_CONTENT_SIZE, ORIGIN_SERVER_ID, PROJECT_PREFIX
+from shared_memory.config import (
+    MAX_CONTENT_SIZE,
+    ORIGIN_SERVER_ID,
+    PROJECT_PREFIX,
+    STATE_SPEC_WARN_CHARS,
+)
 from shared_memory.helpers import (
     get_project_collection,
     get_shared_collection,
@@ -22,6 +27,7 @@ from shared_memory.op_log import (
     fetch_embedding_for_op_log,
 )
 from shared_memory.state import active_sessions
+from shared_memory.state_pointers import check_pointers
 
 
 async def _case_variant_specs(collection, name: str) -> List[str]:
@@ -42,6 +48,35 @@ async def _case_variant_specs(collection, name: str) -> List[str]:
         if other != name and other.casefold() == target and (not status or status == "active"):
             variants.add(other)
     return sorted(variants)
+
+
+def _state_spec_size_warning(content: str) -> Optional[dict]:
+    """Advisory for an oversized state:* spec (interface:state-spec-write-guard-v0).
+
+    State specs are re-read at every go/resume, so they behave as the
+    always-loaded memory layer: every char costs every future session, and a
+    wrong line propagates to all of them. Returns None under the threshold.
+    Never blocks the write.
+    """
+    chars = len(content)
+    if chars <= STATE_SPEC_WARN_CHARS:
+        return None
+    size_bytes = len(content.encode("utf-8"))
+    return {
+        "chars": chars,
+        "threshold_chars": STATE_SPEC_WARN_CHARS,
+        "hard_cap_bytes": MAX_CONTENT_SIZE,
+        "bytes_to_hard_cap": MAX_CONTENT_SIZE - size_bytes,
+        "note": (
+            f"This state spec is {chars} chars (advisory threshold "
+            f"{STATE_SPEC_WARN_CHARS}). It is re-read at every resume, so keep it "
+            "to current task, next steps, blockers and POINTERS. Move finished "
+            "history to a handoff or learning and cite its id. Writes over "
+            f"{MAX_CONTENT_SIZE // 1024}KB are refused. Trimming by more than half "
+            "trips the shrink guard: pass force=True for an intentional trim and "
+            "check dropped_standing in the response. (Advisory; the write was saved.)"
+        ),
+    }
 
 
 @mcp.tool()
@@ -164,6 +199,32 @@ async def memory_define_spec(
             }
     except Exception:
         pass
+
+    # get_spec without project falls back from the caller's project to shared,
+    # but a write without project always lands in shared. So an update that
+    # omits project used to FORK a project spec into a new shared copy that
+    # then shadowed nothing and drifted (backlog_44c1d5797441). Refuse instead:
+    # the caller almost certainly meant the project copy.
+    if not project and existing is None and not force:
+        sess_proj = normalize_project(session_info.get("project", ""))
+        if sess_proj:
+            try:
+                own = await (await get_project_collection(chroma, sess_proj)).get(
+                    ids=[spec_doc_id], include=["metadatas"])
+            except Exception:
+                own = {"ids": []}
+            if own["ids"] and (own["metadatas"][0] or {}).get("status", "active") == "active":
+                return json.dumps({
+                    "error": "spec_exists_in_project",
+                    "spec_name": name,
+                    "project": sess_proj,
+                    "message": (
+                        f"'{name}' exists in project '{sess_proj}', and a write without "
+                        "project would create a separate shared copy. Pass "
+                        f"project='{sess_proj}' to update it, or force=True if you really "
+                        "want a new shared spec with the same name."
+                    ),
+                })
 
     # §7.4 — state-spec multi-instance detection. Every state-spec write
     # registers (project, owner) → ORIGIN_SERVER_ID on first write; later
@@ -412,6 +473,10 @@ async def memory_define_spec(
             "lessons to memory_record_learning or CLAUDE.md. (Advisory; the write "
             "was saved.)"
         )
+    if name.startswith("state:"):
+        _sw = _state_spec_size_warning(content)
+        if _sw:
+            result["size_warning"] = _sw
     if _redacted:
         result.update(redaction_notice(_redacted))
     if _spec_lint_notes:
@@ -547,6 +612,25 @@ async def memory_get_spec(
         }
         if meta.get("json_schema"):
             response["json_schema"] = json.loads(meta["json_schema"])
+        # Owner reading their own state spec: report live pointers that moved
+        # since it was written (interface:state-pointer-check-v0). Advisory.
+        sess = active_sessions[session_id]
+        sess_project = normalize_project(sess.get("project", ""))
+        if (
+            not version
+            and meta.get("spec_type") == "agent_state"
+            and meta.get("spec_owner") == sess.get("claude_instance")
+            and normalize_project(meta.get("project") or project or sess_project) == sess_project
+        ):
+            db = get_mongo()
+            if db is not None and sess_project:
+                check = await check_pointers(
+                    db, chroma, sess_project, current_doc["content"], meta.get("updated") or "",
+                    owner=sess.get("claude_instance", ""),
+                    allowed=lambda coll: collection_allowed(sess, coll),
+                )
+                if check:
+                    response["pointer_check"] = check
         return json.dumps(response, indent=2)
 
     # Miss: surface case-insensitive near-matches (backlog_d3fb15db8acd).

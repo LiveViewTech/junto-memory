@@ -3,7 +3,7 @@
 import json
 import uuid
 from datetime import timedelta
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Union
 
 from mcp.server.fastmcp import Context
 
@@ -129,6 +129,53 @@ def session_title(task, summary, limit: int) -> str:
     return hint[:limit]
 
 
+_RUNTIME_MAX_KEYS = 20
+
+# Served only to sessions that receive a role guideline layer
+# (design:agent-roles-v0 §4, Tom 2026-12-02).
+ROLE_PRECEDENCE_RULE = (
+    "GUIDELINE LAYERS: rules tagged [project:...] beat rules tagged [role:...], "
+    "which beat untagged global rules. If two layers genuinely conflict, follow "
+    "the higher layer AND tell the user once which rules conflict, so it gets "
+    "verified and fixed. Never resolve a real conflict silently."
+)
+
+
+# Prefix on every rule from the global-invariant layer (design:agent-roles-v0
+# §4, layer 1). Self-describing, so it is served to every session without an
+# extra precedence rule; sessions with no invariant rows are unchanged.
+INVARIANT_LABEL = "[INVARIANT: no project or role rule overrides this]"
+
+
+def _clean_runtime(runtime) -> Union[Dict[str, Any], None]:
+    """Self-reported runtime (design:agent-roles-v0 §7) → a small JSON-safe dict.
+
+    Keeps scalar values and one level of scalar-valued dicts (capabilities);
+    drops anything else. None for a missing, empty or non-dict input.
+    """
+    if not isinstance(runtime, dict):
+        return None
+    scalar = (str, int, float, bool)
+    out: Dict[str, Any] = {}
+    def _key_ok(k) -> bool:  # Mongo-safe (persisted_sessions, agent_directory)
+        return isinstance(k, str) and k and "." not in k and not k.startswith("$")
+
+    for k, v in list(runtime.items())[:_RUNTIME_MAX_KEYS]:
+        if not _key_ok(k):
+            continue
+        if isinstance(v, str):
+            out[k] = v[:200]
+        elif isinstance(v, scalar):
+            out[k] = v
+        elif isinstance(v, dict):
+            sub = {sk: (sv[:200] if isinstance(sv, str) else sv)
+                   for sk, sv in list(v.items())[:_RUNTIME_MAX_KEYS]
+                   if _key_ok(sk) and isinstance(sv, scalar)}
+            if sub:
+                out[k] = sub
+    return out or None
+
+
 def guidelines_hash(rules) -> str:
     """Short content hash of a served guideline block (the corpus `version`
     counter is not bumped on rule edits, so it can't key a cache)."""
@@ -156,6 +203,12 @@ async def memory_start_session(
     principal: bool = False,
     guidelines_held: str = None,
     timezone: str = None,
+    roles: List[str] = None,
+    tech: List[str] = None,
+    runtime: Dict = None,
+    resume: bool = False,
+    task_signals: bool = False,
+    rebind_session_id: str = None,
     ctx: Context = None
 ) -> str:
     """
@@ -217,6 +270,42 @@ async def memory_start_session(
             not found"). If it matches, `guidelines` comes back as a short
             unchanged stub instead of the full rules. Never pass it after
             /clear. (interface:start-session-guidelines-held-v0)
+        roles: The KIND of work you do, e.g. ["coder"] or ["qa"]
+            (design:agent-roles-v0). Roles are a FIXED list (memory_admin
+            role_list; aliases like "tester" resolve). An unknown role is
+            dropped with a role_warnings line; the session still starts.
+            Selects role guidelines, role skills and role learnings. Omit to
+            use your registered profile's roles (or none). One role per agent
+            is standard practice.
+        tech: Technologies you work in, e.g. ["csharp", "typescript"]. Omit to
+            inherit the project's registered stack (technical roles only).
+        runtime: What you run on, e.g. {"harness": "claude-code", "model":
+            "claude-opus-5-5", "context_window": 1000000, "backend": "plan"}.
+            Stored on the session; stamps your learnings' authoring_model.
+        resume: True = the MINIMAL reply for a fresh session that already
+            holds its identity layer (guidelines, skills, tools) in context:
+            session_id, guidelines (pass guidelines_held for the short stub),
+            directives, roles/tech, one-shot warnings, and `unread` counts
+            (same lane semantics as get_messages, plus a signals count). The
+            learnings/patterns/active-work/locks/modifications blocks are
+            omitted and not computed; side effects are unchanged. The reply
+            carries `resume: true`. (interface:start-session-resume-v0)
+        task_signals: True = THIS session's inbox subscriptions also receive
+            `notifications/junto/task` pushes (started/completed/abandoned/
+            answered) for this agent. Hosts like Apron set it; agents don't
+            need to. Re-pass it after every reconnect: the push is bound to
+            the transport that called start_session. Missed events:
+            memory_task_events. (interface:junto-task-boundary-v0)
+        rebind_session_id: Reconnect without a new session (resume-v0 1.2.0).
+            Pass the session_id this agent held before its transport dropped.
+            If that session is still active (or restored after a restart) and
+            has the SAME project + claude_instance, THIS transport is bound to
+            it and its id comes back; no new session is created. Auth (role,
+            projects, principal) is worked out from THIS call, never inherited,
+            and this call's fields (task, roles/tech, runtime, task_signals...)
+            replace the session's. Otherwise (unknown, ended, idle-expired,
+            another agent, or a principal) a new session starts as usual. The
+            reply carries `rebound: true|false` whenever this is passed.
     """
     # Cleanup stale sessions on each new session start
     cleanup_stale_sessions()
@@ -396,6 +485,9 @@ async def memory_start_session(
     _registry_warning = None
     _identity_suggestion = None
     _is_worker = False
+    # design:agent-roles-v0 inputs, filled from the registry rows below.
+    _agent_profile = None
+    _project_stack = None
 
     try:
         db = get_mongo()
@@ -404,6 +496,7 @@ async def memory_start_session(
         # construction (no row exists to filter out of any roster surface).
         if db is not None and not principal:
             registered_project = db.projects.find_one({"name": normalized_project})
+            _project_stack = (registered_project or {}).get("stack")
 
             # Path-to-identity: if instance is unknown and working_directory provided,
             # try to match against registered path patterns
@@ -438,6 +531,7 @@ async def memory_start_session(
                         "tier='named'), or use a new name."
                     ), "retired": True})
                 if registered_agent:
+                    _agent_profile = registered_agent.get("profile")
                     # Update last_seen on the registered agent
                     db.registered_agents.update_one(
                         {"project": normalized_project, "name": claude_instance},
@@ -594,21 +688,59 @@ async def memory_start_session(
     except Exception as e:
         print(f"[MCP] Agent directory/registry check failed (non-fatal): {e}")
 
+    # Roles / tech / runtime (design:agent-roles-v0). Explicit args win, then
+    # the registered profile, then (tech only) the project stack.
+    from shared_memory import roles as roles_mod
+    _roles, _tech, _role_warnings = roles_mod.resolve_scopes(
+        roles, tech, _agent_profile, _project_stack,
+        roles_mod.load_registry(get_mongo()) if (roles or (_agent_profile or {}).get("roles")) else None)
+    _runtime = _clean_runtime(runtime)
+    if runtime is not None and _runtime is None:
+        _role_warnings.append("runtime must be an object of simple values; not stored")
+    if not principal and (_roles or _tech or _runtime or roles is not None or tech is not None):
+        try:
+            _db = get_mongo()
+            if _db is not None:
+                _dir_set = {"roles": _roles, "tech": _tech}
+                if _runtime:
+                    _dir_set["last_runtime"] = _runtime
+                _db.agent_directory.update_one(
+                    {"project": normalize_project(project), "instance": claude_instance},
+                    {"$set": _dir_set})
+        except Exception as e:  # noqa: BLE001 - roster display only
+            print(f"[MCP] roles directory write failed (non-fatal): {e}")
+
     chroma = await get_chroma()
 
-    # Generate session ID
-    session_id = f"{project}_{claude_instance}_{uuid.uuid4().hex[:8]}"
+    # Rebind (interface:start-session-resume-v0 1.2.0): reuse the caller's
+    # previous session for this new transport instead of piling up a new one.
+    _rebound = None
+    _prev_session = None
+    if rebind_session_id:
+        _prev_session = active_sessions.get(rebind_session_id)
+        _rebound = bool(
+            _prev_session
+            and not principal
+            and not _prev_session.get("is_principal")
+            and _prev_session.get("project") == project
+            and _prev_session.get("claude_instance") == claude_instance
+        )
 
-    # Ephemeral identities (per-run reporters): the new session replaces the old ones.
-    from shared_memory.helpers import replace_ephemeral_sessions
-    replace_ephemeral_sessions(project, claude_instance)
+    if _rebound:
+        session_id = rebind_session_id
+    else:
+        # Generate session ID
+        session_id = f"{project}_{claude_instance}_{uuid.uuid4().hex[:8]}"
+        # Ephemeral identities (per-run reporters): the new session replaces the old ones.
+        from shared_memory.helpers import replace_ephemeral_sessions
+        replace_ephemeral_sessions(project, claude_instance)
 
     # Register session
     active_sessions[session_id] = {
         "project": project,
         "claude_instance": claude_instance,
         "task": task_description,
-        "started": utc_now_iso(),
+        "started": (_prev_session.get("started") if _rebound else None) or utc_now_iso(),
         "last_activity": utc_now_iso(),
         "blocked_by": None,
         "blocked_reason": None,
@@ -620,6 +752,10 @@ async def memory_start_session(
         # have an entry, but every session-keyed enumerator (get_active_work,
         # the other_claudes briefing block) filters on this flag.
         "is_principal": principal,
+        "task_signals": bool(task_signals),
+        "roles": _roles,
+        "tech": _tech,
+        "runtime": _runtime,
     }
 
     try:
@@ -664,49 +800,72 @@ async def memory_start_session(
 
     # Recent learnings (DYNAMIC — task-driven query)
     _learnings_titles = None
-    try:
-        proj_collection = await get_project_collection(chroma, project)
-        recent_learnings = await proj_collection.query(
-            query_texts=[task_description or "recent learnings"],
-            n_results=3,
-            where={"type": {"$in": ["learning", "gotcha", "handoff"]}}
-        )
-        if recent_learnings["documents"] and recent_learnings["documents"][0]:
-            _titles = [meta.get("title") for meta in recent_learnings["metadatas"][0]]
-            if _titles:
-                _learnings_titles = _titles
-    except Exception:
-        pass
+    if not resume:
+        try:
+            proj_collection = await get_project_collection(chroma, project)
+            recent_learnings = await proj_collection.query(
+                query_texts=[task_description or "recent learnings"],
+                n_results=3,
+                where={"type": {"$in": ["learning", "gotcha", "handoff"]}}
+            )
+            if recent_learnings["documents"] and recent_learnings["documents"][0]:
+                _titles = [meta.get("title") for meta in recent_learnings["metadatas"][0]]
+                if _titles:
+                    _learnings_titles = _titles
+        except Exception:
+            pass
 
     # Shared patterns (DYNAMIC — task-driven query)
     _patterns_titles = None
-    try:
-        shared = await get_shared_collection(chroma, "patterns")
-        patterns_result = await shared.query(
-            query_texts=[task_description or project],
-            n_results=2
-        )
-        if patterns_result["documents"] and patterns_result["documents"][0]:
-            _titles = [meta.get("title") for meta in patterns_result["metadatas"][0]]
-            if _titles:
-                _patterns_titles = _titles
-    except Exception:
-        pass
+    if not resume:
+        try:
+            shared = await get_shared_collection(chroma, "patterns")
+            patterns_result = await shared.query(
+                query_texts=[task_description or project],
+                n_results=2
+            )
+            if patterns_result["documents"] and patterns_result["documents"][0]:
+                _titles = [meta.get("title") for meta in patterns_result["metadatas"][0]]
+                if _titles:
+                    _patterns_titles = _titles
+        except Exception:
+            pass
+
+    # Role/tech-scoped learnings (DYNAMIC — design:agent-roles-v0 §6): only
+    # the scope keys this agent declared, never anyone else's.
+    _scoped_titles = None
+    _skeys = roles_mod.scope_keys(_roles, _tech)
+    if _skeys and not resume:
+        try:
+            _scol = await get_shared_collection(chroma, roles_mod.SCOPED_BUCKET)
+            _sres = await _scol.query(
+                query_texts=[task_description or " ".join(_skeys)],
+                n_results=3,
+                where={"$and": [{"status": "active"}, {"scope_key": {"$in": _skeys}}]},
+            )
+            if _sres["documents"] and _sres["documents"][0]:
+                _scoped_titles = [
+                    f"[{m.get('scope_key')}] {m.get('title')}" for m in _sres["metadatas"][0]
+                ] or None
+        except Exception:
+            pass
 
     # Scope-matched skills (DYNAMIC — design:skill-registry-v0 Phase-1 surfacing).
     # Active, scope-matched how-to procedures as {id,name,trigger} headers, so a
     # short go->do->park session sees its relevant procedures right when session-
     # start IS the moment of doing. Best-effort: never blocks session start.
     _skills_block = None
-    try:
-        from shared_memory.tools.skills import get_scope_matched_skills
-        _matched = get_scope_matched_skills(
-            project, claude_instance, role_description, working_directory
-        )
-        if _matched:
-            _skills_block = _matched
-    except Exception:
-        pass
+    if not resume:
+        try:
+            from shared_memory.tools.skills import get_scope_matched_skills
+            _matched = get_scope_matched_skills(
+                project, claude_instance, role_description, working_directory,
+                roles=_roles, tech=_tech,
+            )
+            if _matched:
+                _skills_block = _matched
+        except Exception:
+            pass
 
     # Fleet directives (DYNAMIC — cross-server "what you need to do" banners).
     # Active, target-matched, un-acked directives for this agent. Best-effort.
@@ -727,7 +886,7 @@ async def memory_start_session(
     # One line per identity: an agent's own session and its inbox plugin's
     # session are the same agent. Prefer the task that isn't plugin boilerplate.
     _by_identity = {}
-    for sid, info in active_sessions.items():
+    for sid, info in ([] if resume else active_sessions.items()):
         if sid == session_id or info.get("is_principal"):
             continue
         key = (info["claude_instance"], info["project"])
@@ -743,16 +902,36 @@ async def memory_start_session(
 
     # Component peers (design:unified-messaging-v0 Stage 1 — ADDRESSING):
     # who else is recently active in any of MY subscribed components?
-    _component_peers = _active_component_peers(
+    _component_peers = [] if resume else _active_component_peers(
         get_mongo(), normalized_project, claude_instance, subscribed_components
     )
 
     # File locks, mods, signals, blocking, interface updates (DYNAMIC)
-    _relevant_locks = get_relevant_locks_for_session(session_id, project)
-    _recent_mods = await get_recent_modifications(chroma, project, session_id)
     _signals = get_pending_signals(claude_instance)
+    # In-memory and cheap, so resume keeps it (resume-v0 1.1.0, Apron AMEND).
     _blocking = get_blocking_others(claude_instance)
-    _interface_updates = await get_interface_updates(chroma, project)
+    if resume:
+        _relevant_locks = _recent_mods = _interface_updates = None
+    else:
+        _relevant_locks = get_relevant_locks_for_session(session_id, project)
+        _recent_mods = await get_recent_modifications(chroma, project, session_id)
+        _interface_updates = await get_interface_updates(chroma, project)
+
+    # Minimal-resume unread counts (interface:start-session-resume-v0): the
+    # same lane semantics as get_messages' lane_counts, plus a signals count.
+    # A failure yields null; it never fails the start.
+    _unread = None
+    if resume:
+        try:
+            from shared_memory.tools.messaging import inbox_lane_counts
+            _udb = get_mongo()
+            if _udb is not None:
+                _unread = inbox_lane_counts(_udb, normalized_project, claude_instance)
+                _unread["signals"] = len(_signals or [])
+                _unread["blocking_others"] = len(_blocking or [])
+        except Exception as _u_err:  # noqa: BLE001
+            print(f"[MCP] resume unread counts failed (non-fatal): {_u_err}")
+            _unread = None
 
     # Server-managed guidelines (STABLE per-project — biggest stable block)
     _guidelines_block = None
@@ -761,10 +940,21 @@ async def memory_start_session(
             get_guidelines_for_session,
             get_guidelines_version,
         )
-        guidelines = get_guidelines_for_session(project)
+        guidelines = get_guidelines_for_session(project, roles=_roles)
         if guidelines:
             _gv = get_guidelines_version()
-            _rules = [g["rule"] for g in guidelines]
+            # With a role layer present, label the non-global rules so the
+            # agent can apply project > role > global (design:agent-roles-v0
+            # §4). Sessions without roles get byte-identical rules.
+            _has_role_layer = any(g["scope"].startswith("role:") for g in guidelines)
+            _rules = [
+                (f"{INVARIANT_LABEL} {g['rule']}" if g["scope"] == "invariant"
+                 else f"[{g['scope']}] {g['rule']}"
+                 if _has_role_layer and g["scope"] != "global" else g["rule"])
+                for g in guidelines
+            ]
+            if _has_role_layer:
+                _rules.append(ROLE_PRECEDENCE_RULE)
             _gh = guidelines_hash(_rules)
             _g_unchanged = bool(guidelines_held) and guidelines_held.strip() == _gh
             if _g_unchanged:
@@ -802,6 +992,8 @@ async def memory_start_session(
                         "guidelines_version": _gv,
                         "guidelines_hash": _gh,
                         "guidelines_unchanged": _g_unchanged,
+                        "resume": bool(resume),
+                        "rebound": bool(_rebound),
                     })
             except Exception:
                 pass
@@ -829,10 +1021,11 @@ async def memory_start_session(
     # 1. STABLE always-present: guidelines (big), tip (constant)
     if _guidelines_block is not None:
         output["guidelines"] = _guidelines_block
-    output["tip"] = _tip
-    # notable_tools: curated, byte-stable (see NOTABLE_TOOLS). Stays in the
-    # stable block so it doesn't disturb prefix caching.
-    output["notable_tools"] = NOTABLE_TOOLS
+    if not resume:
+        output["tip"] = _tip
+        # notable_tools: curated, byte-stable (see NOTABLE_TOOLS). Stays in the
+        # stable block so it doesn't disturb prefix caching.
+        output["notable_tools"] = NOTABLE_TOOLS
 
     # 2. STABLE conditional but stable when present: auth, project
     if _auth_block is not None:
@@ -872,12 +1065,26 @@ async def memory_start_session(
 
     # 4. DYNAMIC: session_id (unique per call) and all per-call query results.
     output["session_id"] = session_id
+    if resume:
+        output["resume"] = True
+    if _rebound is not None:
+        output["rebound"] = _rebound
     # Directives lead the dynamic block — they're must-action notices that
     # persist until the agent acks them with memory_ack_directive.
     if _directives_block:
         output["directives"] = _directives_block
+    if _roles or _tech:
+        output["roles"] = _roles
+        output["tech"] = _tech
+    if _role_warnings:
+        output["role_warnings"] = _role_warnings
+    if resume:
+        # Minimal resume stops here: counts only, no snapshot blocks.
+        output["unread"] = _unread
     if _learnings_titles:
         output["learnings"] = _learnings_titles
+    if _scoped_titles:
+        output["role_learnings"] = _scoped_titles
     if _skills_block:
         output["skills"] = _skills_block
     if _patterns_titles:
@@ -888,7 +1095,7 @@ async def memory_start_session(
     # hours later. Label them so the consuming agent knows to re-pull.
     _has_volatile = bool(_other_active or _component_peers or _relevant_locks
                          or _signals or _blocking)
-    if _has_volatile:
+    if _has_volatile and not resume:
         output["volatile_snapshot_note"] = (
             f"SNAPSHOT AS OF {utc_now_iso()} — other_claudes, component_peers, "
             "relevant_locks, signals, and blocking_others are LIVE STATE, not "
@@ -903,6 +1110,8 @@ async def memory_start_session(
         output["relevant_locks"] = _relevant_locks
     if _recent_mods:
         output["recent_modifications"] = _recent_mods
+    # Signals and blocking_others stay in a resume reply when non-empty: they
+    # are rare and actionable, and no tool pulls them filtered (resume-v0 1.1.0).
     if _signals:
         output["signals"] = _signals
     if _blocking:
@@ -915,7 +1124,7 @@ async def memory_start_session(
         from shared_memory.audit import log_audit
         log_audit("session.start", claude_instance, project,
                   {"task": task_description, "worker": _is_worker, "role": _auth_role,
-                   "principal": principal},
+                   "principal": principal, "resume": bool(resume)},
                   session_id)
     except Exception:
         pass
@@ -927,7 +1136,7 @@ async def memory_start_session(
 async def memory_end_session(
     session_id: str,
     summary: str,
-    files_modified: List[str] = None,
+    files_modified: Union[List[str], str] = None,
     learnings: str = None,
     handoff_notes: str = None,
     ctx: Context = None
@@ -943,7 +1152,8 @@ async def memory_end_session(
     Args:
         session_id: Your session ID from memory_start_session
         summary: Summary of what you accomplished
-        files_modified: List of files you modified
+        files_modified: List of files you modified. A single string is also
+            accepted (one path per line).
         learnings: Any learnings worth recording for other Claudes
         handoff_notes: Notes for the next Claude who works on this
     """
@@ -951,6 +1161,12 @@ async def memory_end_session(
     if error:
         return error
 
+    # A park that fails validation strands an auto-reset agent: it believes it
+    # parked, the server never records it, and no reset is queued (madrox
+    # 11-15 passed files_modified as one string). Accept a string as one path
+    # per line rather than rejecting the whole end_session.
+    if isinstance(files_modified, str):
+        files_modified = [f.strip() for f in files_modified.splitlines() if f.strip()]
     files_modified = files_modified or []
     chroma = await get_chroma()
     session_info = active_sessions[session_id]

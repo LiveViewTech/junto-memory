@@ -120,12 +120,12 @@ async def test_record_learning_redacts_secrets_before_persist(_patch_storage_col
     raw = await storage.memory_record_learning(
         session_id="sess_test",
         title="dev mongo creds",
-        details="MONGO_URI='mongodb://admin:T0mPass1@localhost:27017' for the dev box",
+        details="MONGO_URI='mongodb://admin:FakePw11@localhost:27017' for the dev box",
         project="test",
     )
     response = json.loads(raw)
     stored = " ".join(_patch_storage_collection.added_docs)
-    assert "T0mPass1" not in stored
+    assert "FakePw11" not in stored
     assert "[REDACTED:url_password]" in stored
     assert response["redacted"] == {"url_password": 1}
     assert "redacted_warning" in response
@@ -153,3 +153,43 @@ async def test_clean_write_has_no_redaction_keys(_patch_storage_collection):
         project="test",
     )
     assert "redacted" not in json.loads(raw)
+
+
+async def test_store_redaction_alone_does_not_claim_malformed_emission(_patch_storage_collection):
+    """A redacted secret is not an envelope leak: no action_required scold."""
+    _install_session()
+    raw = await storage.memory_store(
+        session_id="sess_test",
+        title="dev creds",
+        content="MONGO_URI='mongodb://admin:FakePw11@localhost:27017' for the dev box",
+        memory_type="pattern",
+        project="test",
+    )
+    response = json.loads(raw)
+    assert response["status"] == "stored"
+    assert response["redacted"] == {"url_password": 1}
+    assert "action_required" not in response
+    assert "write_lint" not in response
+
+
+async def test_store_envelope_leak_sets_action_required(_patch_storage_collection, monkeypatch):
+    """The envelope-leak recovery path is what earns action_required."""
+    from shared_memory import write_lint
+
+    def _fake_recover(body, field_name, project=None):
+        return body, project, ["stripped a leaked envelope"]
+
+    monkeypatch.setattr(write_lint, "recover_envelope_leak", _fake_recover)
+    _install_session()
+    raw = await storage.memory_store(
+        session_id="sess_test",
+        title="plain",
+        content="nothing secret here",
+        memory_type="pattern",
+        project="test",
+    )
+    response = json.loads(raw)
+    assert response["status"] == "stored_with_recovery"
+    assert response["write_lint"] == ["stripped a leaked envelope"]
+    assert "action_required" in response
+    assert "redacted" not in response

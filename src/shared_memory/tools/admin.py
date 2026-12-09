@@ -98,6 +98,17 @@ async def memory_admin(
                        Notice is push-enabled. Args:
                          value={"seconds_until": <0-3600>, "reason": <optional str>}
                          reason (top-level arg also accepted as fallback).
+        role_list    - The fixed role list (design:agent-roles-v0; Tom 2026-12-03).
+                       value={"include_retired": true} also shows retired roles.
+        role_add / role_update - Owner-only. Add a role, or change one. Args:
+                       name=<role>, value={"description": str, "aliases": [str],
+                       "technical": bool}. A new role needs a description.
+                       technical=false roles do not inherit the project's tech stack.
+        role_retire / role_reactivate - Owner-only. Args: name=<role>. A retired
+                       role is dropped from sessions and refused on new writes;
+                       its records stay but stop surfacing.
+        tech_usage   - Every tech name in use, where, and a flag for odd ones
+                       (unknown / near:<name>). Tech is an open set.
 
     Args:
         session_id: Your session ID
@@ -136,6 +147,7 @@ async def memory_admin(
         "push_control_ack_alert", "push_control_unsuspend_agent",
         "query_set_config", "query_reset_config",
         "drain", "broadcast_restart_warning",
+        "role_add", "role_update", "role_retire", "role_reactivate",
     }
     if action in write_actions:
         # Rename dry-run delegation (backlog_cf11cec31a94): project admins may
@@ -201,6 +213,31 @@ async def memory_admin(
             from_project=session_info.get("project") or "junto",
         )
         return json.dumps(result)
+
+    if action in ("role_list", "role_add", "role_update", "role_retire",
+                  "role_reactivate", "tech_usage"):
+        from shared_memory import roles as roles_mod
+        from shared_memory.clients import get_mongo
+        db = get_mongo()
+        if db is None:
+            return json.dumps({"error": "MongoDB not available"})
+        actor = session_info.get("claude_instance", "unknown")
+        opts = value if isinstance(value, dict) else {}
+        if action == "role_list":
+            return json.dumps({"roles": roles_mod.list_roles(
+                db, include_retired=bool(opts.get("include_retired")))}, default=str)
+        if action == "tech_usage":
+            return json.dumps({"tech": roles_mod.tech_usage(db)}, default=str)
+        if not name:
+            return json.dumps({"error": f"'name' (the role) is required for {action}"})
+        if action in ("role_add", "role_update"):
+            result = roles_mod.upsert_role(db, name, opts.get("description"),
+                                           opts.get("aliases"), opts.get("technical"), actor,
+                                           mode="add" if action == "role_add" else "update")
+        else:
+            result = roles_mod.set_role_status(
+                db, name, "retired" if action == "role_retire" else "active", actor)
+        return json.dumps(result, default=str)
 
     if action == "auth_status":
         return json.dumps({
@@ -486,6 +523,7 @@ async def memory_admin(
                 "list_aliases, push_control_get_config, push_control_set_config, "
                 "push_control_reset_config, push_control_ack_alert, "
                 "push_control_unsuspend_agent, query_get_config, "
-                "query_set_config, query_reset_config"
+                "query_set_config, query_reset_config, role_list, role_add, "
+                "role_update, role_retire, role_reactivate, tech_usage"
             )
         })

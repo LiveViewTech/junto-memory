@@ -2,9 +2,24 @@
 
 ## Identity
 
+Resolve who you are in this order; the first source that is set wins
+(design:agent-roles-v0 §3):
+
+1. **Launcher env / host args.** Run
+   `printenv JUNTO_AGENT JUNTO_PROJECT JUNTO_ROLES JUNTO_TECH`. Any value set
+   there wins over this file. A host such as Apron may instead name you in
+   the system prompt; that also wins.
+2. **`.agent-name`** in this repo (written by a launcher).
+3. **The defaults below.**
+
+Several agents may share this folder, each with its own env. Wherever this
+file names you or your project later, use the resolved values.
+
 - **name:** {AGENT_NAME}
 - **project:** {PROJECT}
 - **role:** {ROLE_DESCRIPTION}
+- **roles:** {ROLES} (kind of work from the server's fixed list, e.g. `coder`;
+  optional, delete the line to use the agent's registered profile)
 
 ## Tech Stack
 
@@ -23,7 +38,11 @@ or send a message via memory_send_message.
 
 ### On Start (do these FIRST, before reading ANY code)
 
-1. Call `memory_start_session(project="{PROJECT}", claude_instance="{AGENT_NAME}")`
+1. Call `memory_start_session(project=<project>, claude_instance=<name>,
+   roles=[<roles>], tech=[<tech>])` with the values resolved under Identity
+   (`JUNTO_ROLES` / `JUNTO_TECH` are comma-separated). Leave out `roles` /
+   `tech` when neither env nor this file sets them; the server then uses
+   your registered profile.
 2. Call `memory_list_backlog(assigned_to="{AGENT_NAME}", project="{PROJECT}")`
 3. Call `memory_get_messages()`
 4. Read the guidelines returned by memory_start_session. They are authoritative.

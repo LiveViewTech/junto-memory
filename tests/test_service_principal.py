@@ -232,7 +232,8 @@ def test_session_title_falls_back_to_summary_for_boilerplate():
 async def test_guidelines_held_returns_stub_when_hash_matches(_wired, _auth_on, monkeypatch):
     from shared_memory.tools import guidelines as g_mod
     monkeypatch.setattr(g_mod, "get_guidelines_for_session",
-                        lambda project: [{"rule": "R1"}, {"rule": "R2"}])
+                        lambda project, roles=None: [{"rule": "R1", "scope": "global"},
+                                                     {"rule": "R2", "scope": "global"}])
     monkeypatch.setattr(g_mod, "get_guidelines_version", lambda db=None: 2)
     full = await _start(claude_instance="g", api_key="smk_valid")
     block = full["guidelines"]

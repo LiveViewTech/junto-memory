@@ -256,7 +256,7 @@ def extract_refs(text: str) -> List[str]:
 async def find_unresolved_refs(text: str, db, chroma, project: str) -> List[str]:
     """Existence-check ID refs in ``text``. Returns refs NOT found in the
     scopes this checker can see (caller's project collection + shared
-    collections + mongo messages/backlog surfaces). Advisory data only —
+    collections incl. shared_scoped + mongo messages). Advisory data only —
     the caller phrases it as "verify if typed from memory", never rejects.
 
     Best-effort by contract: any per-ref lookup failure treats the ref as
@@ -289,7 +289,9 @@ async def find_unresolved_refs(text: str, db, chroma, project: str) -> List[str]
                 collections.append(await get_project_collection(chroma, project))
         except Exception:
             pass
-        for shared_name in ("patterns", "context", "work"):
+        # "scoped" = roles.SCOPED_COLLECTION (shared_scoped): role/tech-scoped
+        # learnings live there, so a ref to one must not read as dangling.
+        for shared_name in ("patterns", "context", "work", "scoped"):
             try:
                 collections.append(await get_shared_collection(chroma, shared_name))
             except Exception:

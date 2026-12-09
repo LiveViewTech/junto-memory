@@ -8,11 +8,12 @@ from typing import List
 from mcp.server.fastmcp import Context
 
 from shared_memory import chunk_index, query_config, rerank
+from shared_memory import roles as roles_mod
 from shared_memory.app import mcp
 from shared_memory.auth import collection_allowed, project_allowed, scoped_projects
 from shared_memory.clients import get_chroma, get_mongo
 from shared_memory.config import OVERLAP_WINDOW_HOURS, PROJECT_PREFIX, SHARED_PREFIX
-from shared_memory.decay import STALE_BELOW
+from shared_memory.decay import STALE_BELOW, is_unreviewed_extract
 from shared_memory.helpers import (
     cleanup_stale_signals,
     embed_query_once,
@@ -32,6 +33,7 @@ from shared_memory.helpers import (
     utc_now_iso,
 )
 from shared_memory.state import active_sessions, active_signals
+from shared_memory.versioning import version_labels
 
 log = logging.getLogger(__name__)
 
@@ -158,7 +160,13 @@ async def memory_query(
     if memory_types:
         where_filter["type"] = {"$in": memory_types}
 
-    where_clause = where_filter if where_filter else None
+    # Chroma accepts ONE top-level operator per where; status + type together
+    # must be wrapped in $and or every scan errors ("Expected where to have
+    # exactly one operator") and memory_types queries return nothing.
+    if len(where_filter) > 1:
+        where_clause = {"$and": [{k: v} for k, v in where_filter.items()]}
+    else:
+        where_clause = where_filter or None
 
     # ── ONE embedding for the whole request (backlog_c5dba6d13707) ──
     # This used to embed `query` once PER COLLECTION — project + shared
@@ -180,13 +188,24 @@ async def memory_query(
     # down, re-applies today's floors and per-collection caps).
     _rr = rerank.enabled_for(_qcfg)
 
-    async def _vscan(col, n):
+    async def _vscan(col, n, where=None):
         """(results, chunked): chunk lane when usable, else the MiniLM query."""
+        where = where_clause if where is None else where
         if _cvec is not None:
-            got = await chunk_index.scan(col, _cvec, n, where_clause)
+            got = await chunk_index.scan(col, _cvec, n, where)
             if got is not None:
                 return got, True
-        return await col.query(**query_kwargs(query, _qvec), n_results=n, where=where_clause), False
+        return await col.query(**query_kwargs(query, _qvec), n_results=n, where=where), False
+
+    # Role/tech-scoped records (design:agent-roles-v0 §6): searched only for
+    # the scope keys this session declared; nobody else ever sees them.
+    _sinfo = active_sessions[session_id]
+    _scope_keys = roles_mod.scope_keys(_sinfo.get("roles") or [], _sinfo.get("tech") or [])
+    _scoped_where = None
+    if _scope_keys:
+        _conds = [{k: v} for k, v in where_filter.items()]
+        _conds.append({"scope_key": {"$in": _scope_keys}})
+        _scoped_where = {"$and": _conds} if len(_conds) > 1 else _conds[0]
 
     # Search project collection if specified
     if project:
@@ -245,7 +264,8 @@ async def memory_query(
                         # capture — consumers fail open on null.
                         "authored_by": meta.get("claude_instance"),
                         "verification": meta.get("verification") or "unreviewed",
-                        "warning": warning if warning else None
+                        "warning": warning if warning else None,
+                        **version_labels(meta.get("tags")),
                     })
                     if _rr:
                         results[-1].update(_sim=relevance, _min=_proj_min, _cap_key="project",
@@ -294,7 +314,8 @@ async def memory_query(
                         "access_count": meta.get("access_count", 0),
                         "authored_by": meta.get("claude_instance"),
                         "verification": meta.get("verification") or "unreviewed",
-                        "warning": warning if warning else None
+                        "warning": warning if warning else None,
+                        **version_labels(meta.get("tags")),
                     })
                     await update_access_stats(proj_collection, h["id"])
         except Exception as e:  # noqa: BLE001
@@ -305,7 +326,9 @@ async def memory_query(
         # Shared results need higher relevance to be included (reduces noise)
         shared_threshold = MIN_RELEVANCE_THRESHOLD + 0.1  # 40% for shared
 
-        for shared_name in ["patterns", "context"]:
+        _buckets = ["patterns", "context"] + ([roles_mod.SCOPED_BUCKET] if _scope_keys else [])
+        for shared_name in _buckets:
+            _is_scoped = shared_name == roles_mod.SCOPED_BUCKET
             try:
                 shared = await get_shared_collection(chroma, shared_name)
                 if _qvec is None:
@@ -314,7 +337,8 @@ async def memory_query(
                     _qvec = await embed_query_once(shared, query)
                 # Max 2 from each shared collection
                 shared_results, _chunked = await _vscan(
-                    shared, rerank.POOL_SHARED if _rr else min(2, limit))
+                    shared, rerank.POOL_SHARED if _rr else min(2, limit),
+                    _scoped_where if _is_scoped else None)
                 _shared_min = (_chunk_min + 0.1) if _chunked else shared_threshold
 
                 if shared_results["documents"] and shared_results["documents"][0]:
@@ -343,7 +367,8 @@ async def memory_query(
                         staleness = format_staleness_warning(meta)
 
                         results.append({
-                            "source": f"shared:{shared_name}",
+                            "source": (meta.get("scope_key") or f"shared:{shared_name}")
+                                      if _is_scoped else f"shared:{shared_name}",
                             "id": doc_id,
                             "title": meta.get("title", "Untitled"),
                             "type": meta.get("type"),
@@ -355,8 +380,11 @@ async def memory_query(
                             "access_count": meta.get("access_count", 0),
                             "authored_by": meta.get("claude_instance"),
                             "verification": meta.get("verification") or "unreviewed",
-                            "warning": staleness if staleness else None
+                            "warning": staleness if staleness else None,
+                            **version_labels(meta.get("tags")),
                         })
+                        if _is_scoped and meta.get("origin_project"):
+                            results[-1]["origin_project"] = meta["origin_project"]
                         if _rr:
                             results[-1].update(_sim=relevance, _min=_shared_min, _cap_key=shared_name,
                                                _text=rerank.doc_text(meta.get("title", ""), doc),
@@ -381,7 +409,8 @@ async def memory_query(
         _pool = [r for r in results if r.get("match") != "exact"]
         _exact_rows = [r for r in results if r.get("match") == "exact"]
         _scores = await rerank.score(query, [r["_text"] for r in _pool])
-        _caps = {"project": limit, "patterns": min(2, limit), "context": min(2, limit)}
+        _caps = {"project": limit, "patterns": min(2, limit), "context": min(2, limit),
+                 roles_mod.SCOPED_BUCKET: min(2, limit)}
         _kept = rerank.apply(_pool, _scores, float(_qcfg.get("rerank_min", 0.5)), _caps)
         if _scores is not None:
             rerank_dropped = len(_pool) - len(_kept)
@@ -438,10 +467,16 @@ async def memory_query(
         # Relevance band: >70% = 0 (best), 50-70% = 1, <50% = 2
         pct = int(r["relevance"].rstrip("%")) / 100
         band = 0 if pct > 0.70 else (1 if pct > 0.50 else 2)
-        # Within band: verified first (interface:verification-state-v0), then
-        # rows past their half-life last (decay flag), then newest first.
-        # Neither lifts nor drops a doc across a band.
-        verified = 0 if r.get("verification") == "verified" else 1
+        # Within band: verified first (interface:verification-state-v0),
+        # unreviewed extractor rows last among the rest, then rows past their
+        # half-life last (decay flag), then newest first. None of these lifts
+        # or drops a doc across a band.
+        if r.get("verification") == "verified":
+            verified = 0
+        elif is_unreviewed_extract(r.get("authored_by"), r.get("verification")):
+            verified = 2
+        else:
+            verified = 1
         stale = 1 if r.get("_decay", 1.0) < STALE_BELOW else 0
         ts = parse_timestamp(r.get("updated") or r.get("created"))
         epoch = ts.timestamp() if ts else 0
@@ -587,20 +622,10 @@ async def memory_get_by_id(
         my_role = session_info.get("role", "agent")
         is_admin = (my_role in ("admin", "user")) or _is_project_admin(db, my_project, my_instance)
         if not is_admin:
-            msg_to = doc.get("to_instance", doc.get("to", ""))
-            msg_project = doc.get("to_project", "")
-            if msg_to != my_instance and msg_to != "*":
-                return json.dumps({
-                    "found": False,
-                    "id": doc_id,
-                    "error": "Permission denied. Only admins/coordinators can view other agents' messages."
-                }, indent=2)
-            if msg_project and msg_project != my_project:
-                return json.dumps({
-                    "found": False,
-                    "id": doc_id,
-                    "error": "Permission denied. Message belongs to a different project."
-                }, indent=2)
+            from shared_memory.tools.messaging import message_access_error
+            denied = message_access_error(doc, my_instance, my_project)
+            if denied:
+                return json.dumps({"found": False, "id": doc_id, "error": denied}, indent=2)
         # Body-pull marks read — canonical read of your own message; skip when
         # an admin peeks at someone else's (don't mark read on their behalf).
         if doc.get("to_instance", doc.get("to")) in (my_instance, "*"):
@@ -672,6 +697,19 @@ async def memory_get_by_id(
                 payload["verification_reason"] = meta.get("verification_reason")
         if resolved_from:
             payload["resolved_from_prefix"] = resolved_from
+        # Backlog tickets: their fields + comment thread (interface:backlog-ideas-comments-v0 §2).
+        if meta.get("type") == "backlog":
+            for _k in ("backlog_status", "priority", "assigned_to", "target_version", "created_by"):
+                if meta.get(_k):
+                    payload[_k] = meta[_k]
+            try:
+                from shared_memory.backlog_comments import list_comments
+                _db = get_mongo()
+                _cm = list_comments(_db, found_id) if _db is not None else []
+                if _cm:
+                    payload["comments"] = _cm
+            except Exception as e:  # noqa: BLE001
+                log.warning("get_by_id: backlog comments failed for %s: %s", found_id, e)
         # Facets ride the follow-through surface too (get_by_id is the
         # documented pointer-chase for /recall). Best-effort, learnings only.
         if found_id.startswith("learning_"):

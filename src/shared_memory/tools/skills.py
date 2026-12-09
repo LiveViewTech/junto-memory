@@ -125,6 +125,44 @@ def _resolve(skills_col, session_id: str, name_or_id: str, project: str):
     return doc
 
 
+def _resolve_skill_scope(db, project: str, role: str = None, agent: str = None):
+    """Validate a skill's role/agent scope (design:agent-roles-v0 §5).
+
+    Returns (role, agent, note, error). `role` comes back as the canonical
+    registry name. A role that is not in the registry but IS a registered
+    agent in `project` is the legacy instance-name usage: it is moved to
+    `agent` scope and `note` says so. Anything else unknown is an error.
+    Shared skills (project "") cannot carry an agent scope: agent names are
+    per project.
+    """
+    from shared_memory import roles as roles_mod
+
+    role = (role or "").strip() or None
+    agent = (agent or "").strip() or None
+    note = None
+    if role:
+        canon = roles_mod.load_registry(db).resolve(role)
+        if canon:
+            role = canon
+        elif project and db.registered_agents.find_one(
+                {"project": project, "name": role}, {"_id": 1}):
+            if agent and agent != role:
+                return None, None, None, (
+                    f"role {role!r} is an agent name, and agent={agent!r} names a "
+                    "different one. Pass a role from the fixed list, or one agent.")
+            agent, role = role, None
+            note = (f"{agent!r} is an agent, not a role: stored as agent scope "
+                    f"(surfaces only to {agent}@{project}). Use agent= for this.")
+        else:
+            return None, None, None, roles_mod.unknown_role_message(
+                role, roles_mod.load_registry(db))
+    if agent and not project:
+        return None, None, None, (
+            "agent scope needs a project: agent names are per project. "
+            "Use role= or tech= for a shared skill.")
+    return role, agent, note, None
+
+
 @mcp.tool()
 async def memory_register_skill(
     session_id: str,
@@ -139,6 +177,8 @@ async def memory_register_skill(
     depends_on: List[str] = None,
     tags: List[str] = None,
     version: str = None,
+    tech: str = None,
+    agent: str = None,
     ctx: Context = None,
 ) -> str:
     """Author (draft) a reusable, task-invoked how-to skill.
@@ -159,8 +199,12 @@ async def memory_register_skill(
             intent-match string for future surfacing — make it specific.
         steps: The procedure body (markdown). What to actually do.
         project: Project this skill belongs to (defaults to your session's).
-        role: Optional role this skill is scoped to (e.g. "et-engine"). Omit
-            for any role in the project.
+        role: Optional role this skill is scoped to (e.g. "qa", "coder"). Omit
+            for any role in the project. With project="" (shared), the skill
+            surfaces in EVERY project for agents declaring that role
+            (design:agent-roles-v0). Must be a role from the fixed list
+            (memory_admin role_list; aliases resolve). An agent name here is
+            stored as `agent` scope instead (legacy usage), with a note.
         directory: Optional codebase path/glob this binds to (e.g. "eval/").
             Many procedures bind to a TREE regardless of role.
         preconditions: Runtime gate — what must be true to run the steps
@@ -172,6 +216,11 @@ async def memory_register_skill(
             (link-tracking for later content-hash staleness).
         tags: Optional tags.
         version: Optional explicit semver; auto-increments patch on body change.
+        tech: Optional technology this skill is scoped to (e.g. "csharp").
+            Surfaces only to agents working in it; with project="" it
+            surfaces in every project for them.
+        agent: Optional agent (instance) name in this project the skill is
+            for. Surfaces only to that agent. Not allowed on shared skills.
     """
     error = require_session(session_id)
     if error:
@@ -206,6 +255,16 @@ async def memory_register_skill(
     else:
         project = normalize_project(project)
     owner = session_info.get("claude_instance", "unknown")
+    role, agent, scope_note, scope_error = _resolve_skill_scope(db, project, role, agent)
+    if scope_error:
+        return json.dumps({"error": scope_error})
+    _scope = {"project": project or "", "role": role, "directory": directory,
+              "agent": agent}
+    if tech:
+        from shared_memory import roles as roles_mod
+        _tnames, _ = roles_mod.normalize_names([tech], roles_mod.TECH_ALIASES)
+        if _tnames:
+            _scope["tech"] = _tnames[0]
 
     try:
         from shared_memory.auth import require_auth
@@ -263,7 +322,7 @@ async def memory_register_skill(
             "trigger": trigger,
             "steps": steps,
             "project": project or "",
-            "scope": {"project": project or "", "role": role, "directory": directory},
+            "scope": _scope,
             "preconditions": preconditions,
             "gotchas": gotchas,
             "depends_on": depends_on,
@@ -290,7 +349,7 @@ async def memory_register_skill(
             "trigger": trigger,
             "steps": steps,
             "project": project or "",
-            "scope": {"project": project or "", "role": role, "directory": directory},
+            "scope": _scope,
             "preconditions": preconditions,
             "gotchas": gotchas,
             "depends_on": depends_on,
@@ -330,6 +389,8 @@ async def memory_register_skill(
     }
     if status_note:
         result["note"] = status_note + " " + result["note"]
+    if scope_note:
+        result["scope_note"] = scope_note
     return json.dumps(result, indent=2)
 
 
@@ -575,6 +636,8 @@ def get_scope_matched_skills(
     role_description: str = None,
     working_directory: str = None,
     limit: int = 8,
+    roles: list = None,
+    tech: list = None,
 ):
     """Return up to `limit` ACTIVE skills scoped to this agent, as bundle
     headers [{id, name, trigger}]. Drafts NEVER surface (trust gate). Best-
@@ -587,14 +650,20 @@ def get_scope_matched_skills(
         when working_directory is known AND matches (helpers._match_path_patterns).
         Unknown working_directory is permissive (included) — we can't disprove
         relevance, and hiding a procedure is worse than showing one extra.
-      - role: skill.scope.role unset → always; else included when it equals the
-        agent's instance name OR appears in its role_description.
+      - agent: skill.scope.agent unset → always; else only that instance.
+      - role: skill.scope.role unset → always; else included when it is one
+        of the agent's declared roles (design:agent-roles-v0), OR (legacy)
+        equals the instance name OR appears in its role_description.
+      - tech: skill.scope.tech unset → always; else only when declared/derived.
+      - cross-project: a skill registered with no project (scope.project "")
+        surfaces in every project when its role or tech matches.
 
     Ranking: pinned first, then most-recently-updated. Headers only — the agent
     pulls the full body with memory_get_skill when it actually needs it.
     """
     docs = _active_scope_matched_docs(
-        project, claude_instance, role_description, working_directory, limit
+        project, claude_instance, role_description, working_directory, limit,
+        roles=roles, tech=tech,
     )
     return [{"id": d["_id"], "name": d.get("name"), "trigger": d.get("trigger")}
             for d in docs]
@@ -607,6 +676,8 @@ def _active_scope_matched_docs(
     working_directory: str = None,
     limit: int = 8,
     strict: bool = False,
+    roles: list = None,
+    tech: list = None,
 ):
     """Shared scope-matcher: ACTIVE skills in `project` matching this agent's
     role/directory, pinned-first then updated-desc, capped at `limit`. Returns
@@ -628,17 +699,36 @@ def _active_scope_matched_docs(
             return []
         proj = normalize_project(project)
         docs = list(db.skills.find({"project": proj, "status": "active"}))
+        roles = [r.lower() for r in roles or []]
+        tech = [t.lower() for t in tech or []]
+        if roles or tech:
+            # Cross-project role/tech skills (design:agent-roles-v0 §5).
+            # Unscoped no-project skills stay unsurfaced, as before.
+            _or = []
+            if roles:
+                _or.append({"scope.role": {"$in": roles}})
+            if tech:
+                _or.append({"scope.tech": {"$in": tech}})
+            docs += list(db.skills.find({"project": "", "status": "active", "$or": _or}))
 
         rd = (role_description or "").lower()
 
         def matches(doc):
             sc = doc.get("scope", {}) or {}
+            sagent = sc.get("agent")
+            if sagent and sagent != claude_instance:
+                return False
             directory = sc.get("directory")
             if directory:
                 if working_directory and not _match_path_patterns(working_directory, [directory]):
                     return False
+            stech = sc.get("tech")
+            if stech and str(stech).lower() not in tech:
+                return False
             srole = sc.get("role")
             if srole:
+                if str(srole).lower() in roles:
+                    return True
                 if srole == claude_instance:
                     return True
                 if rd and srole.lower() in rd:
@@ -706,12 +796,54 @@ def render_skill_md(doc: dict) -> str:
     return "\n".join(fm)
 
 
+def _agent_scopes(db, project: str, agent: str):
+    """(roles, tech) for an agent when the caller has no session to read them
+    from (the launcher / Apron export path).
+
+    The agent_directory row carries what its last start_session resolved
+    (explicit args > profile > project stack). An agent with no such write yet
+    is resolved from its registered profile + the project stack, the same way
+    start_session would. Unknown agent -> ([], [])."""
+    from shared_memory import roles as roles_mod
+
+    if db is None or not agent:
+        return [], []
+    row = db.agent_directory.find_one(
+        {"project": project, "instance": agent}, {"roles": 1, "tech": 1}) or {}
+    if "roles" in row or "tech" in row:
+        return list(row.get("roles") or []), list(row.get("tech") or [])
+    reg_agent = db.registered_agents.find_one(
+        {"project": project, "name": agent}, {"profile": 1})
+    if not reg_agent:
+        return [], []
+    stack = (db.projects.find_one({"name": project}, {"stack": 1}) or {}).get("stack")
+    roles, tech, _ = roles_mod.resolve_scopes(
+        None, None, reg_agent.get("profile"), stack, roles_mod.load_registry(db))
+    return roles, tech
+
+
+def _normalize_scopes(db, roles, tech):
+    """Caller-supplied roles/tech, mapped onto the registry / tech aliases.
+    Unknown roles are dropped (start_session's rule). None stays None."""
+    from shared_memory import roles as roles_mod
+
+    if roles is not None:
+        roles, _, _ = roles_mod.normalize_roles(
+            [r for r in roles if isinstance(r, str)], roles_mod.load_registry(db))
+    if tech is not None:
+        tech, _ = roles_mod.normalize_names(
+            [t for t in tech if isinstance(t, str)], roles_mod.TECH_ALIASES)
+    return roles, tech
+
+
 def build_skill_export(
     project: str,
     role: str = None,
     role_description: str = None,
     working_directory: str = None,
     limit: int = 25,
+    roles: list = None,
+    tech: list = None,
 ) -> dict:
     """Shared export CORE for the Phase-2 SKILL.md producer. Called by BOTH the
     memory_export_skills MCP tool AND the POST /export-skills REST route so the
@@ -725,12 +857,27 @@ def build_skill_export(
     empty export (the launcher prunes by footer; count:0 on an outage would
     wipe every materialized skill). Drafts are never exported.
 
+    `role` is the agent (instance) name, as the contract has always used it.
+    Its declared roles/tech (design:agent-roles-v0) come from `roles`/`tech`
+    when the caller passes them, else from the agent's directory row/profile
+    (_agent_scopes), so role- and tech-scoped skills export exactly as they
+    surface at session start.
+
     Returns the exact wire shape:
         {project, count, skills: [{id, name, relpath, content}]}
     """
     proj = normalize_project(project)
+    db = get_mongo()
+    if db is None:
+        raise RuntimeError("MongoDB unavailable")
+    roles, tech = _normalize_scopes(db, roles, tech)
+    if roles is None or tech is None:
+        _r, _t = _agent_scopes(db, proj, role)
+        roles = _r if roles is None else roles
+        tech = _t if tech is None else tech
     docs = _active_scope_matched_docs(
-        proj, role, role_description, working_directory, limit, strict=True
+        proj, role, role_description, working_directory, limit, strict=True,
+        roles=roles, tech=tech,
     )
     skills = [{
         "id": d["_id"],
@@ -760,8 +907,10 @@ async def memory_export_skills(
     Args:
         session_id: Your session ID.
         project: Project to export (defaults to your session's).
-        role: Role to scope to (defaults to your session's agent name). Role-
-            agnostic skills are always included.
+        role: Agent name to scope to (defaults to your session's agent name).
+            Its declared roles/tech are applied too: yours when it is you,
+            else that agent's registered ones. Role-agnostic skills are
+            always included.
         directory / working_directory: Directory scope to match (working_directory
             is the agent's cwd; directory-agnostic skills always included).
         limit: Max skills to export (default 25).
@@ -776,10 +925,17 @@ async def memory_export_skills(
     session_info = active_sessions[session_id]
     proj = project if project else session_info.get("project")
     role = role if role is not None else session_info.get("claude_instance")
+    # Your own export uses this session's resolved roles/tech; another agent's
+    # (or another project's) falls back to its registered ones.
+    own = (role == session_info.get("claude_instance")
+           and normalize_project(proj) == normalize_project(session_info.get("project") or ""))
+    roles = session_info.get("roles") if own else None
+    tech = session_info.get("tech") if own else None
 
     try:
         result = build_skill_export(
-            proj, role, session_info.get("role_description"), working_directory, limit
+            proj, role, session_info.get("role_description"), working_directory, limit,
+            roles=roles, tech=tech,
         )
     except Exception as e:
         # Fail loud: don't hand the pruning launcher a misleading empty export.

@@ -595,6 +595,26 @@ def test_push_rejects_unknown_op_type():
     assert "op_type" in result["results"][0]["reason"]
 
 
+def test_push_rejects_backlog_ops_as_local_only():
+    """Backlog items never replicate (Tom 2026-11-04): a peer's backlog op is refused, not applied."""
+    db = _FakeMongoDB()
+    chroma = _FakeChroma()
+    result = _push(db, chroma, [_op("backlog.added", 1), _op("backlog.updated", 2)])
+    assert _dispositions(result) == ["rejected", "rejected"]
+    assert all("local_only" in r["reason"] for r in result["results"])
+
+
+def test_push_rejects_role_tech_scoped_ops_as_local_only():
+    """design:agent-roles-v0 §6c: shared_scoped records never replicate in v0."""
+    db = _FakeMongoDB()
+    chroma = _FakeChroma()
+    op = _learning_op(1)
+    op["ref"] = {"collection": "shared_scoped", "doc_id": "learning_0000000000000001"}
+    result = _push(db, chroma, [op])
+    assert _dispositions(result) == ["rejected"]
+    assert "shared_scoped" in result["results"][0]["reason"]
+
+
 # ───────────────────────────────────────────────────────────────────
 # Schema gate (§4.4)
 # ───────────────────────────────────────────────────────────────────

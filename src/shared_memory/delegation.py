@@ -1141,6 +1141,20 @@ def _check_canaries(task, canary_items) -> Dict[str, Any]:
             "failed": failed}
 
 
+def leak_check(output: Any) -> Dict[str, int]:
+    """§6.4 backstop: secret kinds found in one restricted-scope output ({} = clean).
+
+    Runs the same detector as message/spec redaction over the JSON-serialised
+    output. It catches shaped and key=value secrets, not partial or paraphrased
+    values; the submission-time schema check (§6.3) stays the primary control."""
+    from shared_memory.redact import redact_secrets
+    try:
+        text = json.dumps(output, default=str)
+    except (TypeError, ValueError):
+        text = str(output)
+    return redact_secrets(text)[1]
+
+
 def complete_run(db, key_doc: Dict[str, Any], body: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Dict]]:
     """Record results, apply routes. Returns (response, notices_to_send)."""
     import jsonschema
@@ -1174,6 +1188,7 @@ def complete_run(db, key_doc: Dict[str, Any], body: Dict[str, Any]) -> Tuple[Dic
     route_counts: Dict[str, int] = {}
     stored = []
     failed_items = 0
+    blocked: List[Any] = []
     for it in real:
         meta = dict(it.get("meta") or {})
         meta["item_ref"] = it.get("item_ref")
@@ -1183,6 +1198,14 @@ def complete_run(db, key_doc: Dict[str, Any], body: Dict[str, Any]) -> Tuple[Dic
             problems = [e.message for e in validator.iter_errors(out)][:3]
             if problems:
                 err = "schema: " + "; ".join(problems)
+        if not err and out is not None and scope.get("restricted"):
+            kinds = leak_check(out)
+            if kinds:
+                # Never store or route the raw value (§6.4): drop the output.
+                err = "leak_check: blocked, output held a raw secret (" + ", ".join(
+                    f"{k}x{n}" for k, n in sorted(kinds.items())) + ")"
+                out = None
+                blocked.append(it.get("item_ref"))
         if err or out is None:
             failed_items += 1
             stored.append({"item_ref": it.get("item_ref"), "meta": meta, "error": (err or "no output")[:500],
@@ -1240,6 +1263,18 @@ def complete_run(db, key_doc: Dict[str, Any], body: Dict[str, Any]) -> Tuple[Dic
                      f"moved past them. Handle them another way:\n" + "\n".join(lines) + more
                      + f"\nDetails: memory_job(run_id='{run['_id']}', action='result')."),
         })
+    if blocked:
+        from shared_memory.config import SERVER_OWNER_NAME
+        refs = ", ".join(str(r) for r in blocked[:20]) + (f" and {len(blocked) - 20} more" if len(blocked) > 20 else "")
+        notices.append({
+            "to": ([f"human:{SERVER_OWNER_NAME.lower()}"] if SERVER_OWNER_NAME else []) + [task["owner"]],
+            "category": "task", "kind": "delegated_failure", "owner": task.get("owner"), "urgency": "high",
+            "subject": f"[{task['name']}] LEAK CHECK blocked {len(blocked)} result(s)",
+            "body": (f"Restricted scope '{scope.get('_id')}', task '{task['name']}' ({task['_id']}) run {run['_id']}: "
+                     f"{len(blocked)} item output(s) contained a raw secret and were dropped, not stored or routed "
+                     f"(interface:delegated-inference-v0 §6.4). Items: {refs}. Tighten the output_schema or the "
+                     f"instructions so results carry locators/types only."),
+        })
     if canary.get("failed"):
         notices.append({
             "to": [task["owner"]], "category": "info", "kind": "delegated_failure",
@@ -1291,7 +1326,7 @@ def digest_due(db, now: Optional[datetime] = None) -> List[Dict[str, Any]]:
     for task in db.di_tasks.find({"deleted": {"$ne": True}, "schedule": {"$ne": None},
                                   "digest_next_at": {"$ne": None, "$lte": now}}):
         since = now - timedelta(days=1)
-        runs = list(db.di_runs.find({"task_id": task["_id"], "queued_at": {"$gte": since}}))
+        runs = list(db.di_runs.find({"task_id": task["_id"], "queued_at": {"$gte": since}}).sort("queued_at", 1))
         done = [r for r in runs if r["status"] == "done"]
         failed = [r for r in runs if r["status"] == "failed"]
         examined = sum(r.get("items_examined", 0) for r in done)
@@ -1332,6 +1367,8 @@ async def send_notices(db, notices: List[Dict[str, Any]]) -> int:
     """Persist + push each notice as a system message to every target."""
     from shared_memory import notify as human_notify
     from shared_memory.config import ACTION_CATEGORIES
+    from shared_memory.op_log import emit_op_log
+    from shared_memory.redact import redact_fields
     from shared_memory.tools.messaging import _build_announce_packet, _notify_inbox_for_send
 
     sent = 0
@@ -1356,11 +1393,15 @@ async def send_notices(db, notices: List[Dict[str, Any]]) -> int:
                 continue
             now = _now()
             category = n.get("category", "info")
+            # Same secret redaction as memory_send_message (messaging.py): a
+            # notice body rendered from a source item must not carry a raw secret.
+            (subject, body), _red = redact_fields(n.get("subject"), n.get("body"), tool="delegation",
+                                                  fields=["subject", "body"])
             doc = {
                 "_id": f"msg_{uuid.uuid4().hex[:12]}",
                 "to_instance": agent, "to_project": project,
                 "from_instance": "delegation", "from_project": "junto", "from_session": None,
-                "subject": n.get("subject"), "message": n.get("body"),
+                "subject": subject, "message": body,
                 "priority": "normal", "category": category,
                 "obligation": "open" if category in ACTION_CATEGORIES else None,
                 "reply_to": None, "in_response_to": None, "chain_depth": 0,
@@ -1377,6 +1418,15 @@ async def send_notices(db, notices: List[Dict[str, Any]]) -> int:
             except Exception as e:
                 log.error("delegation: notice insert failed for %s: %s", target, e)
                 continue
+            # op_log row, like a live send (learning_85acaaeb750849b4).
+            # Best-effort: emit_op_log never raises.
+            emit_op_log(
+                db,
+                op_type="message.sent",
+                actor={"agent": "delegation", "project": "junto", "session_id": None},
+                ref={"collection": "messages", "doc_id": doc["_id"]},
+                payload=doc,
+            )
             try:
                 await _notify_inbox_for_send(project, agent, _build_announce_packet(doc))
             except Exception as e:  # persisted; pull still works

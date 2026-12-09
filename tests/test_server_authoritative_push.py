@@ -20,7 +20,6 @@ contract:message-lanes-v0 §E. Pins the SERVER half of the delivery flip:
 import json
 import os
 import sys
-
 from datetime import timedelta
 
 sys.path.insert(0, os.path.dirname(__file__))  # sibling test-module reuse (no conftest)
@@ -91,6 +90,7 @@ FROZEN_FIELDS = {
     "mode", "from_agent", "from_project", "category", "priority", "msg_id",
     "chain_depth", "in_response_to", "obligation_state", "subject",
     "require_human", "is_system_notice", "created_at",
+    "sent_by_human",  # additive, interface:apron-message-envelope-v0 (2026-12-04)
 }
 
 
@@ -227,3 +227,10 @@ async def test_get_messages_surfaces_subject(monkeypatch):
         assert by_id["m_plain"]["subject"] is None  # absent field serializes as None
     finally:
         sessions.pop(sid, None)
+
+
+def test_announce_carries_sent_by_human():
+    base = {"_id": "msg_h", "category": "task", "priority": "normal",
+            "from_instance": "tom", "from_project": "junto"}
+    assert m._build_announce_packet({**base, "sent_by_human": True})["sent_by_human"] is True
+    assert m._build_announce_packet(base)["sent_by_human"] is False

@@ -40,7 +40,7 @@ cp agents.example.json agents.json
 
 CLAUDE.md templates for Claude Code projects using the shared memory server.
 
-- `AGENT_CLAUDE.md` — Standard agent template with full session lifecycle, memory rules, and parking checklist. Replace `{PROJECT}`, `{AGENT_NAME}`, `{ROLE_DESCRIPTION}`, and `{TECH_STACK_LIST}` with your values.
+- `AGENT_CLAUDE.md` — Standard agent template with full session lifecycle, memory rules, and parking checklist. Replace `{PROJECT}`, `{AGENT_NAME}`, `{ROLE_DESCRIPTION}`, `{ROLES}` (optional; e.g. `coder`) and `{TECH_STACK_LIST}` with your values. Launcher env (`JUNTO_AGENT` / `JUNTO_PROJECT` / `JUNTO_ROLES` / `JUNTO_TECH`) overrides these at run time, so several agents can share one folder.
 - `COORDINATOR_CLAUDE.md` — Coordinator agent template (diagnoses and delegates, doesn't implement). Replace placeholders with your team structure.
 
 Also see the root-level files:
